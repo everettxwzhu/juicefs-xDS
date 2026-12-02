@@ -67,6 +67,10 @@ func (s *fakeDeviceChunkStore) allocVRAM(size int) ([]byte, uintptr) {
 	return b, addr
 }
 
+func (s *fakeDeviceChunkStore) DeviceIOUnit() uint64 {
+	return 4096
+}
+
 func (s *fakeDeviceChunkStore) RegisterDeviceBuffer(devPtr uintptr, size uint64) (*chunk.DeviceBuffer, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

@@ -130,6 +130,7 @@ type xdsLoadCall struct {
 //
 //  1. cachedStore.currentDownload (outermost, storage download paths only)
 //  2. xdsCache slot / entry pin   (acquireSlot / pin / pinBatch)
+//     2.5 rmwSectorLocks             (ascending physical-sector stripe order, RMW paths only)
 //  3. xdsCache.stagingCh          (unaligned staging/RMW paths only)
 //  4. xdsCache CPU buffer         (acquireCPUBuf — leaf resource, never waits for 1..3)
 type xdsCache struct {
@@ -942,6 +943,9 @@ func (c *xdsCache) evictOneLocked() (uint32, uintptr, uint64, bool) {
 func (c *xdsCache) populateAndPin(ctx context.Context, key xdsBlockKey, blockSize int, fillFn func(ctx context.Context, cbuf *xdsCPUBuf) error) (*xdsEntry, error) {
 	if ctx == nil {
 		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	if uint64(blockSize) > c.slotSize {
 		return nil, fmt.Errorf("xds: block %d_%d size %d exceeds slot size %d", key.sliceID, key.indx, blockSize, c.slotSize)

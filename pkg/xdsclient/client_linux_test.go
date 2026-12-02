@@ -558,3 +558,156 @@ func TestDispatcherUnregisterBypassesUnrelatedInflight(t *testing.T) {
 		t.Fatalf("bufRef=1 unregister after completion failed: %v", err)
 	}
 }
+
+// TestDispatcherHungControlDoesNotHangCloseOrIO reproduces P1 #3:
+// A stalled control-socket RPC must not block Client.Close() past closeTimeout or wedge
+// concurrent in-flight ExecOps deadline enforcement, and Close must never invoke native
+// xds_client_close while a stalled C callback still references raw client state.
+func TestDispatcherHungControlDoesNotHangCloseOrIO(t *testing.T) {
+	t.Run("hung_ctrl_bounded_close", func(t *testing.T) {
+		c := newTestDispatcherClient(4, func(_ []testPumpOp, _ []testPumpResult, _ uint32) int { return 0 })
+		ctrlStarted := make(chan struct{})
+		unblockCtrl := make(chan struct{})
+		defer close(unblockCtrl)
+
+		var closeCalled atomic.Bool
+		c.setTestCloseHook(20*time.Millisecond, func() {
+			closeCalled.Store(true)
+		})
+
+		ctrlDone := make(chan error, 1)
+		go func() {
+			ctrlDone <- c.execControlForBufTest(9, func() error {
+				close(ctrlStarted)
+				<-unblockCtrl
+				return nil
+			})
+		}()
+		<-ctrlStarted
+
+		start := time.Now()
+		err := c.Close()
+		elapsed := time.Since(start)
+		if !errors.Is(err, ErrTimeout) {
+			t.Fatalf("expected ErrTimeout from Close during hung ctrl, got %v", err)
+		}
+		if elapsed > 150*time.Millisecond {
+			t.Fatalf("Close hung past closeTimeout while ctrl was stalled: elapsed=%v", elapsed)
+		}
+		if closeCalled.Load() {
+			t.Fatal("Close invoked native closeFn while stalled ctrl callback still owned raw client")
+		}
+		if !c.HasUncompletedDMA() || c.Faulted() == nil {
+			t.Fatal("expected stalled ctrl Close timeout to fault session and retain DMA quarantine")
+		}
+		select {
+		case cerr := <-ctrlDone:
+			if !errors.Is(cerr, ErrTimeout) {
+				t.Fatalf("expected stalled ctrl caller to receive ErrTimeout, got %v", cerr)
+			}
+		case <-time.After(100 * time.Millisecond):
+			t.Fatal("stalled ctrl caller was not woken on Close timeout")
+		}
+	})
+
+	t.Run("hung_ctrl_does_not_wedge_inflight_io_deadline", func(t *testing.T) {
+		var (
+			mu          sync.Mutex
+			nextID      uint64
+			submittedCh = make(chan struct{}, 1)
+		)
+		pump := func(submitOps []testPumpOp, _ []testPumpResult, waitUs uint32) int {
+			mu.Lock()
+			for i := range submitOps {
+				nextID++
+				submitOps[i].SubmitRC = 0
+				submitOps[i].RequestID = nextID
+				select {
+				case submittedCh <- struct{}{}:
+				default:
+				}
+			}
+			mu.Unlock()
+			if waitUs > 0 {
+				time.Sleep(time.Duration(waitUs) * time.Microsecond)
+			}
+			return 0
+		}
+		c := newTestDispatcherClient(4, pump)
+		c.setTestCloseHook(20*time.Millisecond, func() {})
+		defer c.Close()
+
+		ioDone := make(chan error, 1)
+		go func() {
+			ioDone <- c.ExecOps([]IOOp{{Kind: OpRead, BlobHandle: 1, BufferRef: 1, Size: 4096}}, 40*time.Millisecond)
+		}()
+		<-submittedCh
+
+		ctrlStarted := make(chan struct{})
+		unblockCtrl := make(chan struct{})
+		defer close(unblockCtrl)
+		ctrlDone := make(chan error, 1)
+		go func() {
+			ctrlDone <- c.execControlForBufTest(2, func() error {
+				close(ctrlStarted)
+				<-unblockCtrl
+				return nil
+			})
+		}()
+		<-ctrlStarted
+
+		select {
+		case err := <-ioDone:
+			if !errors.Is(err, ErrTimeout) {
+				t.Fatalf("expected in-flight ExecOps to fail with ErrTimeout, got %v", err)
+			}
+		case <-time.After(300 * time.Millisecond):
+			t.Fatal("in-flight ExecOps deadline wedged behind stalled control callback")
+		}
+		select {
+		case err := <-ctrlDone:
+			if !errors.Is(err, ErrTimeout) {
+				t.Fatalf("expected stalled ctrl to receive ErrTimeout, got %v", err)
+			}
+		case <-time.After(150 * time.Millisecond):
+			t.Fatal("stalled ctrl caller did not fail with ErrTimeout")
+		}
+	})
+
+	t.Run("hung_direct_call_bounded_close", func(t *testing.T) {
+		c := newTestDispatcherClient(4, func(_ []testPumpOp, _ []testPumpResult, _ uint32) int { return 0 })
+		directStarted := make(chan struct{})
+		unblockDirect := make(chan struct{})
+		defer close(unblockDirect)
+
+		var closeCalled atomic.Bool
+		c.setTestCloseHook(20*time.Millisecond, func() {
+			closeCalled.Store(true)
+		})
+
+		go func() {
+			_ = c.execDirectCallForTest(func() error {
+				close(directStarted)
+				<-unblockDirect
+				return nil
+			})
+		}()
+		<-directStarted
+
+		start := time.Now()
+		err := c.Close()
+		elapsed := time.Since(start)
+		if !errors.Is(err, ErrTimeout) {
+			t.Fatalf("expected ErrTimeout from Close during hung direct call, got %v", err)
+		}
+		if elapsed > 150*time.Millisecond {
+			t.Fatalf("Close hung past closeTimeout while direct call was stalled: elapsed=%v", elapsed)
+		}
+		if closeCalled.Load() {
+			t.Fatal("Close invoked native closeFn while direct call still held raw client")
+		}
+		if !c.HasUncompletedDMA() || c.Faulted() == nil {
+			t.Fatal("expected stalled direct call Close timeout to fault session and retain quarantine")
+		}
+	})
+}

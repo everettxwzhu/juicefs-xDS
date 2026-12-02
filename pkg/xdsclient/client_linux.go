@@ -241,29 +241,34 @@ type pumpFunc func(
 // that pipelines concurrent callers up to QueueDepth and pumps submissions/completions
 // in batches via a single CGO call.
 type Client struct {
-	raw          *C.xds_client_t
-	meta         Metadata
-	maxQD        int
-	pumpFn       pumpFunc
-	closeFn      func(raw *C.xds_client_t)
-	closeTimeout time.Duration
-	closeMu      sync.RWMutex
-	closeOnce    sync.Once
-	closeErr     error
-	closed       atomic.Bool
-	leakedDMA    atomic.Int32
+	raw            *C.xds_client_t
+	meta           Metadata
+	maxQD          int
+	pumpFn         pumpFunc
+	closeFn        func(raw *C.xds_client_t)
+	closeTimeout   time.Duration
+	ctrlTimeout    time.Duration
+	closeMu        sync.Mutex
+	directInflight int
+	directDoneCh   chan struct{}
+	closeOnce      sync.Once
+	closeErr       error
+	closed         atomic.Bool
+	rawLeaked      atomic.Bool
+	leakedDMA      atomic.Int32
 
 	// Atomic submission gate: guarantees Close never orphans queued requests.
-	inMu      sync.Mutex
-	stopping  bool
-	faultErr  error
-	faultCh   chan struct{}
-	faultOnce sync.Once
-	inReqs    []*batchReq
-	inCtrls   []*ctrlReq
-	notifyCh  chan struct{}
-	doneCh    chan struct{}
-	wakeFlag  C.uint32_t
+	inMu         sync.Mutex
+	stopping     bool
+	stopDeadline time.Time
+	faultErr     error
+	faultCh      chan struct{}
+	faultOnce    sync.Once
+	inReqs       []*batchReq
+	inCtrls      []*ctrlReq
+	notifyCh     chan struct{}
+	doneCh       chan struct{}
+	wakeFlag     C.uint32_t
 }
 
 // Connect opens a session to a running xds_service.
@@ -355,28 +360,120 @@ func (c *Client) FaultCh() <-chan struct{} {
 	return c.faultCh
 }
 
-// HasUncompletedDMA reports whether submitted DMA requests timed out without confirmation.
-// While true, callers must quarantine referenced buffers instead of reusing or freeing them.
+// HasUncompletedDMA reports whether submitted DMA requests or stalled control RPCs remain
+// unconfirmed on this session. While true, callers must quarantine referenced buffers instead
+// of reusing or freeing them.
 func (c *Client) HasUncompletedDMA() bool {
-	return c.leakedDMA.Load() > 0
+	return c.leakedDMA.Load() > 0 || c.rawLeaked.Load()
+}
+
+func (c *Client) effectiveCloseTimeout() time.Duration {
+	if c.closeTimeout > 0 {
+		return c.closeTimeout
+	}
+	if c.Faulted() != nil {
+		return faultedCloseTimeout
+	}
+	return defaultCloseTimeout
+}
+
+func (c *Client) beginDirectCall() (*C.xds_client_t, error) {
+	if err := c.Faulted(); err != nil {
+		return nil, err
+	}
+	c.closeMu.Lock()
+	defer c.closeMu.Unlock()
+	if c.closed.Load() || c.rawLeaked.Load() {
+		return nil, ErrClosed
+	}
+	c.directInflight++
+	return c.raw, nil
+}
+
+func (c *Client) endDirectCall() {
+	c.closeMu.Lock()
+	c.directInflight--
+	if c.directInflight == 0 && c.directDoneCh != nil {
+		close(c.directDoneCh)
+		c.directDoneCh = nil
+	}
+	c.closeMu.Unlock()
 }
 
 // Close atomically closes submission intake, drains or fails all accepted requests cleanly,
-// stops the dispatcher loop, and disconnects from xds_service with a bounded wait so a silent
-// peer on the control socket cannot hang callers indefinitely. Safe to call concurrently.
+// stops the dispatcher loop, waits for active direct control calls, and disconnects from
+// xds_service under one overall bounded timeout so a silent peer on the control socket cannot
+// hang callers indefinitely or free c.raw while a blocked C callback still references it.
 func (c *Client) Close() error {
 	c.closeOnce.Do(func() {
+		timeout := c.effectiveCloseTimeout()
+		deadline := time.Now().Add(timeout)
+
 		c.inMu.Lock()
 		c.stopping = true
+		c.stopDeadline = deadline
 		c.closed.Store(true)
 		c.inMu.Unlock()
 		c.signalWake()
-		<-c.doneCh
 
+		failTimeout := func() {
+			c.rawLeaked.Store(true)
+			c.leakedDMA.Add(1)
+			c.setFault(ErrTimeout)
+			c.closeErr = fmt.Errorf("xds close: %w", ErrTimeout)
+		}
+
+		// Phase 1: Wait for dispatcher loop to exit within the overall close budget.
+		if rem := time.Until(deadline); rem <= 0 {
+			select {
+			case <-c.doneCh:
+			default:
+				failTimeout()
+				return
+			}
+		} else {
+			timer := time.NewTimer(rem)
+			select {
+			case <-c.doneCh:
+				timer.Stop()
+			case <-timer.C:
+				failTimeout()
+				return
+			}
+		}
+
+		// Phase 2: Wait for active direct control calls (RegisterDeviceBuffer / AllocCPUBuffer)
+		// to return before touching c.raw, bounded by the same overall close budget.
 		c.closeMu.Lock()
+		if c.directInflight > 0 {
+			ch := make(chan struct{})
+			c.directDoneCh = ch
+			c.closeMu.Unlock()
+			rem := time.Until(deadline)
+			if rem <= 0 {
+				failTimeout()
+				return
+			}
+			timer := time.NewTimer(rem)
+			select {
+			case <-ch:
+				timer.Stop()
+			case <-timer.C:
+				failTimeout()
+				return
+			}
+			c.closeMu.Lock()
+		}
+		if c.rawLeaked.Load() || c.directInflight > 0 {
+			c.closeMu.Unlock()
+			failTimeout()
+			return
+		}
 		raw := c.raw
 		c.raw = nil
 		c.closeMu.Unlock()
+
+		// Phase 3: Disconnect native xds_client_t within remaining budget.
 		if raw != nil || c.closeFn != nil {
 			fn := c.closeFn
 			if fn == nil {
@@ -387,20 +484,21 @@ func (c *Client) Close() error {
 				fn(raw)
 				close(done)
 			}()
-			timeout := c.closeTimeout
-			if timeout <= 0 {
-				if c.Faulted() != nil {
-					timeout = faultedCloseTimeout
-				} else {
-					timeout = defaultCloseTimeout
+			rem := time.Until(deadline)
+			if rem <= 0 {
+				select {
+				case <-done:
+				default:
+					failTimeout()
 				}
+				return
 			}
+			timer := time.NewTimer(rem)
 			select {
 			case <-done:
-			case <-time.After(timeout):
-				c.leakedDMA.Add(1)
-				c.setFault(ErrTimeout)
-				c.closeErr = fmt.Errorf("xds close: %w", ErrTimeout)
+				timer.Stop()
+			case <-timer.C:
+				failTimeout()
 			}
 		}
 	})
@@ -414,16 +512,16 @@ func (c *Client) RegisterDeviceBuffer(devPtr uintptr, size uint64) (uint64, erro
 	if devPtr == 0 || size == 0 {
 		return 0, syscall.EINVAL
 	}
-	if err := c.Faulted(); err != nil {
+	raw, err := c.beginDirectCall()
+	if err != nil {
 		return 0, err
 	}
-	c.closeMu.RLock()
-	defer c.closeMu.RUnlock()
-	if c.closed.Load() || c.raw == nil {
+	defer c.endDirectCall()
+	if raw == nil {
 		return 0, ErrClosed
 	}
 	var ref C.uint64_t
-	rc := C.jfs_xds_register_device_buffer(c.raw, C.uint64_t(devPtr), C.uint64_t(size), &ref)
+	rc := C.jfs_xds_register_device_buffer(raw, C.uint64_t(devPtr), C.uint64_t(size), &ref)
 	if rc != 0 {
 		return 0, xdsErr("register_gpu_buffer", int(rc))
 	}
@@ -452,17 +550,17 @@ func (c *Client) AllocCPUBuffer(size uint64) (*CPUBuffer, error) {
 	if size == 0 {
 		return nil, syscall.EINVAL
 	}
-	if err := c.Faulted(); err != nil {
+	raw, err := c.beginDirectCall()
+	if err != nil {
 		return nil, err
 	}
-	c.closeMu.RLock()
-	defer c.closeMu.RUnlock()
-	if c.closed.Load() || c.raw == nil {
+	defer c.endDirectCall()
+	if raw == nil {
 		return nil, ErrClosed
 	}
 	var addr unsafe.Pointer
 	var ref C.uint64_t
-	if rc := C.xds_client_alloc_buffer(c.raw, C.uint64_t(size), &addr, &ref); rc != 0 {
+	if rc := C.xds_client_alloc_buffer(raw, C.uint64_t(size), &addr, &ref); rc != 0 {
 		return nil, xdsErr("alloc_buffer", int(rc))
 	}
 	return &CPUBuffer{
@@ -741,11 +839,10 @@ func (c *Client) runLoop() {
 			failAllPending(ErrClosed)
 		}
 
-		// Execute queued control ops on the runLoop goroutine.
-		// Buffer unregistration uses control_fd + readv_groups check only, so it can execute
-		// immediately whenever NO in-flight op references that specific bufRef (avoiding 30+ms
-		// drain stalls behind unrelated streaming buffers). SHM-ring control ops (GetBlob/
-		// ReleaseBlob/FreeCPUBuffer) still wait for len(inflight) == 0.
+		// Execute queued control ops while pausing data-plane pumpFn (preventing concurrent
+		// access to c.raw / client->readv_groups). Running ctrl.fn asynchronously under a
+		// bounded wait guarantees a silent control socket cannot freeze in-flight ExecOps
+		// deadline enforcement or Client.Close().
 		if faultErr == nil && !stopping && len(pendingCtrls) > 0 {
 			ctrl := pendingCtrls[0]
 			canRun := len(inflight) == 0
@@ -760,7 +857,64 @@ func (c *Client) runLoop() {
 			}
 			if canRun {
 				pendingCtrls = pendingCtrls[1:]
-				ctrl.done <- ctrl.fn(c.raw)
+				ctrlDone := make(chan error, 1)
+				go func(fn func(*C.xds_client_t) error, raw *C.xds_client_t) {
+					ctrlDone <- fn(raw)
+				}(ctrl.fn, c.raw)
+
+				ctrlTO := c.ctrlTimeout
+				if ctrlTO <= 0 {
+					ctrlTO = defaultTimeout
+				}
+				ctrlDeadline := time.Now().Add(ctrlTO)
+				for _, b := range activeBatches {
+					if b.inflight > 0 && b.req.deadline.Before(ctrlDeadline) {
+						ctrlDeadline = b.req.deadline
+					}
+				}
+				var stopDL time.Time
+				for {
+					waitDL := ctrlDeadline
+					if !stopDL.IsZero() && stopDL.Before(waitDL) {
+						waitDL = stopDL
+					}
+					rem := time.Until(waitDL)
+					if rem <= 0 {
+						// Stalled control RPC exceeded deadline: quarantine c.raw permanently so
+						// Close() never frees it while C is blocked, fault session, and unblock
+						// both ctrl and in-flight/queued ExecOps callers cleanly.
+						c.rawLeaked.Store(true)
+						enterFault(ErrTimeout)
+						ctrl.done <- ErrTimeout
+						break
+					}
+					timer := time.NewTimer(rem)
+					done := false
+					select {
+					case err := <-ctrlDone:
+						timer.Stop()
+						ctrl.done <- err
+						done = true
+					case <-c.notifyCh:
+						timer.Stop()
+						c.inMu.Lock()
+						if c.stopping {
+							stopping = true
+							if stopDL.IsZero() {
+								if !c.stopDeadline.IsZero() {
+									stopDL = c.stopDeadline
+								} else {
+									stopDL = time.Now().Add(c.effectiveCloseTimeout())
+								}
+							}
+						}
+						c.inMu.Unlock()
+					case <-timer.C:
+					}
+					if done {
+						break
+					}
+				}
 				continue
 			}
 		}
@@ -820,7 +974,7 @@ func (c *Client) runLoop() {
 		}
 
 		// Idle / exit check under c.inMu so no concurrent arrival can be missed or orphaned.
-		if pending.len() == 0 && len(inflight) == 0 && len(pendingCtrls) == 0 && (len(leaked) == 0 || stopping) {
+		if pending.len() == 0 && len(inflight) == 0 && len(pendingCtrls) == 0 && (len(leaked) == 0 || stopping || c.rawLeaked.Load()) {
 			c.inMu.Lock()
 			if len(c.inReqs) > 0 || len(c.inCtrls) > 0 {
 				c.inMu.Unlock()
@@ -1099,6 +1253,14 @@ func (c *Client) execControlForTest(fn func() error) error {
 
 func (c *Client) execControlForBufTest(bufRef uint64, fn func() error) error {
 	return c.execControlForBuf(bufRef, func(_ *C.xds_client_t) error { return fn() })
+}
+
+func (c *Client) execDirectCallForTest(fn func() error) error {
+	if _, err := c.beginDirectCall(); err != nil {
+		return err
+	}
+	defer c.endDirectCall()
+	return fn()
 }
 
 func (c *Client) setTestCloseHook(timeout time.Duration, fn func()) {

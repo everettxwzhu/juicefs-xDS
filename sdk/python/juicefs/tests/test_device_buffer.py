@@ -328,6 +328,51 @@ class TestDeviceBufferSDK(unittest.TestCase):
             jfs.check_error(0, jfs_init, (0, 0, b"myvol"))
         self.assertIn("myvol", str(ctx.exception))
 
+    def test_device_io_unit_and_exact_size_tensor_vs_padded_arena(self):
+        reads = []
+
+        class IOUnitLib(FakeLib):
+            def __init__(self):
+                super().__init__()
+                self.reg_calls = 0
+
+            def jfs_device_io_unit(self, tid, h):
+                return 4096
+
+            def jfs_register_device_buffer(self, tid, h, ptr, size):
+                self.reg_calls += 1
+                return super().jfs_register_device_buffer(tid, h, ptr, size)
+
+            def jfs_pread_device(self, tid, fd, handle, buf_off, length, file_off):
+                reads.append((handle.value, buf_off.value, length.value, file_off.value))
+                return length.value
+
+        lib = IOUnitLib()
+        cli = FakeClient(lib, 606)
+        f = jfs.File(lib, 9, "/small.bin", "rb", jfs.MODE_READ, 8192, 0, client=cli)
+
+        self.assertEqual(cli.device_io_unit(), 4096)
+        self.assertEqual(cli.aligned_device_size(4000), 4096)
+        self.assertEqual(cli.aligned_device_size(4096), 4096)
+        self.assertEqual(cli.aligned_device_size(4097), 8192)
+        self.assertEqual(cli.aligned_device_size(0), 0)
+
+        # Standalone exact-size 4000B tensor fails fast with clear ValueError BEFORE wasting a registration ref.
+        exact_tensor = DummyTensor(0x4000000, 4000)
+        with self.assertRaises(ValueError) as ctx:
+            f.read_to_tensor(exact_tensor, file_offset=0)
+        self.assertIn("aligned_device_size", str(ctx.exception))
+        self.assertEqual(lib.reg_calls, 0)
+
+        # 4000B sub-view inside a 4096B registered padded arena succeeds with zero extra register calls.
+        arena_sz = cli.aligned_device_size(4000)
+        with cli.register_device_buffer(0x5000000, arena_sz) as arena:
+            view = DummyTensor(0x5000000, 4000)
+            n = f.read_to_tensor(view, file_offset=0)
+            self.assertEqual(n, 4000)
+            self.assertEqual(lib.reg_calls, 1)
+            self.assertEqual(reads[-1], (arena.handle, 0, 4000, 0))
+
 
 if __name__ == "__main__":
     unittest.main()

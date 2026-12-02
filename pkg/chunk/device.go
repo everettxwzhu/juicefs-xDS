@@ -40,6 +40,7 @@ type DeviceReadReq struct {
 
 // DeviceStore is implemented by ChunkStore instances that support direct device-memory DMA.
 type DeviceStore interface {
+	DeviceIOUnit() uint64
 	RegisterDeviceBuffer(devPtr uintptr, size uint64) (*DeviceBuffer, error)
 	UnregisterDeviceBuffer(buf *DeviceBuffer) error
 	ReadDeviceBatch(ctx context.Context, reqs []DeviceReadReq) error

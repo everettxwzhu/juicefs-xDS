@@ -110,13 +110,26 @@ func (f *fakeXDSTransport) Close() error            { return nil }
 func (f *fakeXDSTransport) RegisterDeviceBuffer(devPtr uintptr, size uint64) (uint64, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	b, ok := f.fakeMem[devPtr]
-	if !ok || uint64(len(b)) < size {
+	var slice []byte
+	if b, ok := f.fakeMem[devPtr]; ok && uint64(len(b)) >= size {
+		slice = b[:size]
+	} else {
+		for base, b := range f.fakeMem {
+			if devPtr >= base {
+				off := uint64(devPtr - base)
+				if off <= uint64(len(b)) && size <= uint64(len(b))-off {
+					slice = b[off : off+size]
+					break
+				}
+			}
+		}
+	}
+	if slice == nil {
 		return 0, syscall.EINVAL
 	}
 	ref := f.nextBufRef
 	f.nextBufRef++
-	f.buffers[ref] = b[:size]
+	f.buffers[ref] = slice
 	return ref, nil
 }
 
@@ -1814,5 +1827,305 @@ func TestXDSBatchedRMWParallelColdUnalignedAndCPUPoolCapFallback(t *testing.T) {
 	}
 	for i := 1; i < len(held); i++ {
 		held[i].release()
+	}
+}
+
+// TestXDSConcurrentAndAliasedRMWPreservesAllUpdates reproduces P1 #1:
+// Non-overlapping sub-sector RMW reads targeting the same physical VRAM sector via either
+// aliased DeviceBuffer registrations in one batch or concurrent callers/stores must NEVER lose updates.
+func TestXDSConcurrentAndAliasedRMWPreservesAllUpdates(t *testing.T) {
+	const blockSize = 64 << 10
+	const ioUnit = 4096
+
+	t.Run("same_batch_aliased_registrations", func(t *testing.T) {
+		store, tr := newTestXDSCachedStore(t, "none", blockSize, 1024<<10, 2)
+		defer store.Close()
+
+		vram, devPtr := tr.allocVRAM(2 * ioUnit)
+		for i := range vram {
+			vram[i] = 0xA7
+		}
+		bufA, err := store.RegisterDeviceBuffer(devPtr, 2*ioUnit)
+		if err != nil {
+			t.Fatalf("register bufA: %v", err)
+		}
+		defer store.UnregisterDeviceBuffer(bufA)
+		bufB, err := store.RegisterDeviceBuffer(devPtr, 2*ioUnit)
+		if err != nil {
+			t.Fatalf("register bufB: %v", err)
+		}
+		defer store.UnregisterDeviceBuffer(bufB)
+
+		// Single batch updating [0,100) via bufA and [100,200) via aliased bufB on the same sector.
+		reqs := []DeviceReadReq{
+			{SliceID: 0, Len: 100, Dst: bufA, DstOff: 0},
+			{SliceID: 0, Len: 100, Dst: bufB, DstOff: 100},
+		}
+		if err := store.ReadDeviceBatch(context.Background(), reqs); err != nil {
+			t.Fatalf("aliased batch RMW failed: %v", err)
+		}
+		for i := 0; i < 200; i++ {
+			if vram[i] != 0 {
+				t.Fatalf("aliased batch lost update at byte %d: got 0x%02x want 0x00", i, vram[i])
+			}
+		}
+		for i := 200; i < ioUnit; i++ {
+			if vram[i] != 0xA7 {
+				t.Fatalf("aliased batch corrupted sentinel at byte %d: got 0x%02x want 0xA7", i, vram[i])
+			}
+		}
+	})
+
+	t.Run("same_batch_subsector_shifted_alias", func(t *testing.T) {
+		store, tr := newTestXDSCachedStore(t, "none", blockSize, 1024<<10, 2)
+		defer store.Close()
+
+		vram, devPtr := tr.allocVRAM(2 * ioUnit)
+		for i := range vram {
+			vram[i] = 0xA7
+		}
+		bufA, err := store.RegisterDeviceBuffer(devPtr, 2*ioUnit)
+		if err != nil {
+			t.Fatalf("register bufA: %v", err)
+		}
+		defer store.UnregisterDeviceBuffer(bufA)
+		// bufB starts at devPtr+512 so its sector [0,4096) overlaps bufA's sector [0,4096).
+		bufB, err := store.RegisterDeviceBuffer(devPtr+512, ioUnit)
+		if err != nil {
+			t.Fatalf("register bufB: %v", err)
+		}
+		defer store.UnregisterDeviceBuffer(bufB)
+
+		reqs := []DeviceReadReq{
+			{SliceID: 0, Len: 100, Dst: bufA, DstOff: 0},
+			{SliceID: 0, Len: 100, Dst: bufB, DstOff: 100}, // physical [612, 712)
+		}
+		if err := store.ReadDeviceBatch(context.Background(), reqs); err != nil {
+			t.Fatalf("shifted alias batch RMW failed: %v", err)
+		}
+		for i := 0; i < 100; i++ {
+			if vram[i] != 0 {
+				t.Fatalf("shifted alias lost bufA update at %d: got 0x%02x", i, vram[i])
+			}
+		}
+		for i := 612; i < 712; i++ {
+			if vram[i] != 0 {
+				t.Fatalf("shifted alias lost bufB update at %d: got 0x%02x", i, vram[i])
+			}
+		}
+		if vram[100] != 0xA7 || vram[611] != 0xA7 || vram[712] != 0xA7 {
+			t.Fatalf("shifted alias corrupted sentinel bytes")
+		}
+	})
+
+	t.Run("concurrent_cross_store_same_sector", func(t *testing.T) {
+		tr := newFakeXDSTransport(1024<<10, ioUnit, 8)
+		tr.ioDelay = 5 * time.Millisecond
+		makeStore := func() *cachedStore {
+			obj, err := object.CreateStorage("mem", "", "", "", "")
+			if err != nil {
+				t.Fatalf("create mem storage: %v", err)
+			}
+			cfg := Config{
+				BlockSize:     blockSize,
+				Compress:      "none",
+				MaxDownload:   4,
+				GetTimeout:    5 * time.Second,
+				BufferSize:    32 << 20,
+				CacheDir:      "memory",
+				CacheSize:     0,
+				CacheEviction: Eviction2Random,
+				XDSCacheSize:  4 * (1024 << 10),
+			}
+			cfg.SelfCheck("test-rmw-concurrent")
+			st := NewCachedStore(obj, cfg, nil).(*cachedStore)
+			cfg.XDSService = "fake"
+			xc, err := newXDSCacheWithTransport(tr, &cfg)
+			if err != nil {
+				t.Fatalf("newXDSCacheWithTransport: %v", err)
+			}
+			st.xds = xc
+			return st
+		}
+		s1 := makeStore()
+		defer s1.Close()
+		s2 := makeStore()
+		defer s2.Close()
+
+		vram, devPtr := tr.allocVRAM(ioUnit)
+		for i := range vram {
+			vram[i] = 0xA7
+		}
+		b1, err := s1.RegisterDeviceBuffer(devPtr, ioUnit)
+		if err != nil {
+			t.Fatalf("register b1: %v", err)
+		}
+		defer s1.UnregisterDeviceBuffer(b1)
+		b2, err := s2.RegisterDeviceBuffer(devPtr, ioUnit)
+		if err != nil {
+			t.Fatalf("register b2: %v", err)
+		}
+		defer s2.UnregisterDeviceBuffer(b2)
+
+		var wg sync.WaitGroup
+		errCh := make(chan error, 2)
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			errCh <- s1.ReadDeviceBatch(context.Background(), []DeviceReadReq{{SliceID: 0, Len: 100, Dst: b1, DstOff: 0}})
+		}()
+		go func() {
+			defer wg.Done()
+			errCh <- s2.ReadDeviceBatch(context.Background(), []DeviceReadReq{{SliceID: 0, Len: 100, Dst: b2, DstOff: 100}})
+		}()
+		wg.Wait()
+		close(errCh)
+		for err := range errCh {
+			if err != nil {
+				t.Fatalf("concurrent RMW error: %v", err)
+			}
+		}
+		for i := 0; i < 200; i++ {
+			if vram[i] != 0 {
+				t.Fatalf("concurrent RMW lost update at byte %d: got 0x%02x want 0x00", i, vram[i])
+			}
+		}
+		for i := 200; i < ioUnit; i++ {
+			if vram[i] != 0xA7 {
+				t.Fatalf("concurrent RMW corrupted sentinel at byte %d: got 0x%02x want 0xA7", i, vram[i])
+			}
+		}
+	})
+}
+
+// TestXDSCanceledColdReadReturnsErrorWithoutPanic reproduces P1 #2:
+// Pre-canceled and mid-flight-canceled contexts must NEVER return nil (fake success) or panic
+// on nil *xdsEntry across streaming, two-phase wave, and unaligned pinOrPopulateBlocks paths.
+func TestXDSCanceledColdReadReturnsErrorWithoutPanic(t *testing.T) {
+	const blockSize = 64 << 10
+	store, tr := newTestXDSCachedStore(t, "none", blockSize, 1024<<10, 4)
+	defer store.Close()
+
+	payload := make([]byte, 4*blockSize)
+	for i := range payload {
+		payload[i] = byte(i*17 + 3)
+	}
+	writeTestSlice(t, store, 3001, payload)
+
+	vram, devPtr := tr.allocVRAM(len(payload))
+	devBuf, err := store.RegisterDeviceBuffer(devPtr, uint64(len(vram)))
+	if err != nil {
+		t.Fatalf("RegisterDeviceBuffer: %v", err)
+	}
+	defer store.UnregisterDeviceBuffer(devBuf)
+
+	canceledCtx, cancelNow := context.WithCancel(context.Background())
+	cancelNow()
+	initBudget := store.xds.waveBudget
+
+	// 1. Single cold block (streaming path): must return context.Canceled, not nil.
+	for i := range vram {
+		vram[i] = 0xDD
+	}
+	if err := store.ReadDeviceBatch(canceledCtx, []DeviceReadReq{{
+		SliceID: 3001, SliceLen: len(payload), SliceOff: 0, Len: blockSize, Dst: devBuf, DstOff: 0,
+	}}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("1-block canceled cold read: got err=%v, want context.Canceled", err)
+	}
+
+	// 2. Multi-block cold read (two-phase wave path): must return context.Canceled, not panic.
+	if err := store.ReadDeviceBatch(canceledCtx, []DeviceReadReq{{
+		SliceID: 3001, SliceLen: len(payload), SliceOff: 0, Len: 2 * blockSize, Dst: devBuf, DstOff: 0,
+	}}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("2-block canceled cold read: got err=%v, want context.Canceled", err)
+	}
+
+	// 3. Multi-block cold unaligned read (pinOrPopulateBlocks): must return context.Canceled, not panic.
+	if err := store.ReadDeviceBatch(canceledCtx, []DeviceReadReq{{
+		SliceID: 3001, SliceLen: len(payload), SliceOff: 1337, Len: 2 * blockSize, Dst: devBuf, DstOff: 0,
+	}}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("unaligned canceled cold read: got err=%v, want context.Canceled", err)
+	}
+
+	// 4. Mid-flight cancel during multi-block cold read: must return context.Canceled without panic or budget leak.
+	tr.ioDelay = 15 * time.Millisecond
+	midCtx, cancelMid := context.WithCancel(context.Background())
+	go func() {
+		time.Sleep(5 * time.Millisecond)
+		cancelMid()
+	}()
+	if err := store.ReadDeviceBatch(midCtx, []DeviceReadReq{{
+		SliceID: 3001, SliceLen: len(payload), SliceOff: 0, Len: 4 * blockSize, Dst: devBuf, DstOff: 0,
+	}}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("mid-flight canceled cold read: got err=%v, want context.Canceled", err)
+	}
+	tr.ioDelay = 0
+
+	if store.xds.waveBudget != initBudget {
+		t.Fatalf("waveBudget leaked after cancellations: got %d want %d", store.xds.waveBudget, initBudget)
+	}
+	store.xds.mu.Lock()
+	for k, e := range store.xds.entries {
+		if e.pins != 0 {
+			store.xds.mu.Unlock()
+			t.Fatalf("entry %v still pinned (%d) after canceled reads", k, e.pins)
+		}
+	}
+	store.xds.mu.Unlock()
+}
+
+// TestXDSExactSizeUnalignedBufferAndPaddedArena verifies P2 #4:
+// 1. DeviceIOUnit exposes the hardware alignment unit (4096 B).
+// 2. An exact-size 4000 B standalone buffer returns EINVAL when reading 4000 B (never overflows allocation).
+// 3. A 4000 B read inside a 4096 B padded registered arena succeeds and preserves trailing sentinel bytes.
+func TestXDSExactSizeUnalignedBufferAndPaddedArena(t *testing.T) {
+	const blockSize = 64 << 10
+	store, tr := newTestXDSCachedStore(t, "none", blockSize, 1024<<10, 2)
+	defer store.Close()
+
+	if unit := store.DeviceIOUnit(); unit != 4096 {
+		t.Fatalf("DeviceIOUnit()=%d want 4096", unit)
+	}
+	payload := make([]byte, blockSize)
+	for i := range payload {
+		payload[i] = byte((i*19 + 5) & 0xff)
+	}
+	writeTestSlice(t, store, 3002, payload)
+
+	// 1. Exact 4000 B standalone buffer -> rejected with EINVAL (envEnd 4096 > 4000).
+	_, exactPtr := tr.allocVRAM(4000)
+	exactBuf, err := store.RegisterDeviceBuffer(exactPtr, 4000)
+	if err != nil {
+		t.Fatalf("RegisterDeviceBuffer(4000): %v", err)
+	}
+	defer store.UnregisterDeviceBuffer(exactBuf)
+	if err := store.ReadDeviceBatch(context.Background(), []DeviceReadReq{{
+		SliceID: 3002, SliceLen: len(payload), SliceOff: 0, Len: 4000, Dst: exactBuf, DstOff: 0,
+	}}); !errors.Is(err, syscall.EINVAL) {
+		t.Fatalf("exact-size 4000B read: got %v, want EINVAL", err)
+	}
+
+	// 2. 4096 B padded arena reading exact 4000 B -> succeeds & preserves trailing 96 sentinel bytes.
+	arena, arenaPtr := tr.allocVRAM(4096)
+	for i := range arena {
+		arena[i] = 0xC9
+	}
+	arenaBuf, err := store.RegisterDeviceBuffer(arenaPtr, 4096)
+	if err != nil {
+		t.Fatalf("RegisterDeviceBuffer(4096): %v", err)
+	}
+	defer store.UnregisterDeviceBuffer(arenaBuf)
+	if err := store.ReadDeviceBatch(context.Background(), []DeviceReadReq{{
+		SliceID: 3002, SliceLen: len(payload), SliceOff: 0, Len: 4000, Dst: arenaBuf, DstOff: 0,
+	}}); err != nil {
+		t.Fatalf("padded arena 4000B read failed: %v", err)
+	}
+	if !bytes.Equal(arena[:4000], payload[:4000]) {
+		t.Fatal("padded arena 4000B payload mismatch")
+	}
+	for i := 4000; i < 4096; i++ {
+		if arena[i] != 0xC9 {
+			t.Fatalf("padded arena corrupted sentinel at %d: got 0x%02x want 0xC9", i, arena[i])
+		}
 	}
 }

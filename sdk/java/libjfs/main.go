@@ -2062,6 +2062,19 @@ func (w *wrapper) getDevBuf(handle uint64) *chunk.DeviceBuffer {
 	return buf
 }
 
+//export jfs_device_io_unit
+func jfs_device_io_unit(pid int64, h int64) int64 {
+	w := F(h)
+	if w == nil {
+		return int64(EINVAL)
+	}
+	unit := w.DeviceIOUnit()
+	if unit == 0 {
+		return int64(ENOTSUP)
+	}
+	return int64(unit)
+}
+
 //export jfs_register_device_buffer
 func jfs_register_device_buffer(pid int64, h int64, devPtr uint64, size uint64) int64 {
 	w := F(h)

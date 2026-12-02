@@ -50,6 +50,47 @@ type rmwPatch struct {
 	sliceOff int
 }
 
+const rmwLockStripes = 256
+
+var rmwSectorLocks [rmwLockStripes]sync.Mutex
+
+// acquireRMWSectorLocks acquires the unique physical-sector stripes covering [physBase, physBase+ioUnit)
+// in strictly ascending order (global DAG Rank 2.5: after cache pin, before stagingCh / CPUBuf).
+// Serializes concurrent RMW transactions on overlapping VRAM sectors across goroutines, stores,
+// and aliased DeviceBuffer registrations without risking deadlock.
+func acquireRMWSectorLocks(physBases []uint64, ioUnit uint64) func() {
+	if len(physBases) == 0 {
+		return func() {}
+	}
+	var stack [16]int
+	stripes := stack[:0]
+	add := func(s int) {
+		for _, x := range stripes {
+			if x == s {
+				return
+			}
+		}
+		stripes = append(stripes, s)
+	}
+	for _, base := range physBases {
+		s0 := int((base / ioUnit) % rmwLockStripes)
+		s1 := int(((base + ioUnit - 1) / ioUnit) % rmwLockStripes)
+		add(s0)
+		if s1 != s0 {
+			add(s1)
+		}
+	}
+	slices.Sort(stripes)
+	for _, s := range stripes {
+		rmwSectorLocks[s].Lock()
+	}
+	return func() {
+		for i := len(stripes) - 1; i >= 0; i-- {
+			rmwSectorLocks[stripes[i]].Unlock()
+		}
+	}
+}
+
 func (store *cachedStore) execUnalignedSegs(ctx context.Context, xc *xdsCache, segs []unalignedSeg) error {
 	var (
 		coalesced []DeviceReadReq
@@ -119,6 +160,9 @@ func (store *cachedStore) execUnalignedAlignedDst(ctx context.Context, xc *xdsCa
 
 	const maxWaveBlocks = 32
 	for pos := 0; pos < len(pieces); {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		waveGrant := xc.tryAcquireWaveBudget(maxWaveBlocks)
 		maxBlks := max(1, waveGrant)
 		blkIdx := make(map[xdsBlockKey]int, min(len(pieces)-pos, maxBlks)*2)
@@ -314,6 +358,9 @@ func (store *cachedStore) execAlignedDstFallback(ctx context.Context, xc *xdsCac
 // pinOrPopulateBlocks pins cached source blocks and concurrently downloads/populates any missing
 // blocks (Rank 1 -> 2 -> 4, releasing Rank 1 & 4 before returning with only Rank 2 pinned).
 func (store *cachedStore) pinOrPopulateBlocks(ctx context.Context, xc *xdsCache, blks []xdsBlockSpec) ([]*xdsEntry, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	pinned := make([]*xdsEntry, len(blks))
 	var missIdx []int
 	for i, b := range blks {
@@ -354,6 +401,17 @@ func (store *cachedStore) pinOrPopulateBlocks(ctx context.Context, xc *xdsCache,
 		errMu    sync.Mutex
 		firstErr error
 	)
+	recordErr := func(err error) {
+		if err == nil {
+			return
+		}
+		errMu.Lock()
+		if firstErr == nil {
+			firstErr = err
+		}
+		errMu.Unlock()
+		cancelWork()
+	}
 	jobs := make(chan int, len(missIdx))
 	for _, idx := range missIdx {
 		jobs <- idx
@@ -365,18 +423,14 @@ func (store *cachedStore) pinOrPopulateBlocks(ctx context.Context, xc *xdsCache,
 		go func() {
 			defer wg.Done()
 			for idx := range jobs {
-				if workCtx.Err() != nil {
+				if err := workCtx.Err(); err != nil {
+					recordErr(err)
 					return
 				}
 				b := blks[idx]
 				e, err := store.populateXDSBlock(workCtx, xc, b.key, b.objKey, b.blockLen)
 				if err != nil {
-					errMu.Lock()
-					if firstErr == nil {
-						firstErr = err
-					}
-					errMu.Unlock()
-					cancelWork()
+					recordErr(err)
 					return
 				}
 				pinned[idx] = e
@@ -384,6 +438,19 @@ func (store *cachedStore) pinOrPopulateBlocks(ctx context.Context, xc *xdsCache,
 		}()
 	}
 	wg.Wait()
+	if firstErr == nil {
+		if err := ctx.Err(); err != nil {
+			firstErr = err
+		}
+	}
+	if firstErr == nil {
+		for _, e := range pinned {
+			if e == nil {
+				firstErr = context.Canceled
+				break
+			}
+		}
+	}
 	if firstErr != nil {
 		if !xc.client.HasUncompletedDMA() {
 			xc.unpinAll(pinned)
@@ -398,20 +465,18 @@ func (store *cachedStore) pinOrPopulateBlocks(ctx context.Context, xc *xdsCache,
 // sectors into 1 stagingSlot + 1 hugepage CPU buffer (4 batched ExecOps total, deadlock-free).
 func (store *cachedStore) execRMWBatch(ctx context.Context, xc *xdsCache, rmwSegs []DeviceReadReq) error {
 	ioUnit := xc.ioUnit
-	type sectorKey struct {
-		dst     *DeviceBuffer
-		secBase uint64
-	}
 	type rmwSector struct {
-		dst     *DeviceBuffer
-		secBase uint64
-		patches []rmwPatch
-		fullCov bool
+		dst      *DeviceBuffer
+		secBase  uint64
+		physBase uint64
+		patches  []rmwPatch
+		fullCov  bool
 	}
 
-	// 1. Split any multi-sector RMW segments and group patches by target (dst, secBase),
-	//    preserving exact per-sector input order for overwrite semantics.
-	secIdx := make(map[sectorKey]int, len(rmwSegs))
+	// 1. Split any multi-sector RMW segments and group patches by target physical VRAM sector
+	//    (uint64(dst.Ptr)+secBase) so aliased registrations hitting the same physical sector merge
+	//    instead of racing, preserving exact per-sector input order for overwrite semantics.
+	secIdx := make(map[uint64]int, len(rmwSegs))
 	sectors := make([]rmwSector, 0, len(rmwSegs))
 	for _, req := range rmwSegs {
 		for off := 0; off < req.Len; {
@@ -419,12 +484,12 @@ func (store *cachedStore) execRMWBatch(ctx context.Context, xc *xdsCache, rmwSeg
 			secBase := alignDownU64(curDst, ioUnit)
 			inSec := curDst - secBase
 			take := min(req.Len-off, int(ioUnit-inSec))
-			sk := sectorKey{dst: req.Dst, secBase: secBase}
-			idx, ok := secIdx[sk]
+			physBase := uint64(req.Dst.Ptr) + secBase
+			idx, ok := secIdx[physBase]
 			if !ok {
 				idx = len(sectors)
-				secIdx[sk] = idx
-				sectors = append(sectors, rmwSector{dst: req.Dst, secBase: secBase})
+				secIdx[physBase] = idx
+				sectors = append(sectors, rmwSector{dst: req.Dst, secBase: secBase, physBase: physBase})
 			}
 			sectors[idx].patches = append(sectors[idx].patches, rmwPatch{
 				inSec:    inSec,
@@ -486,6 +551,9 @@ func (store *cachedStore) execRMWBatch(ctx context.Context, xc *xdsCache, rmwSeg
 	const maxRMWBlocks = 64
 
 	for pos := 0; pos < len(sectors); {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		blkIdx := make(map[xdsBlockKey]int, 16)
 		var blks []xdsBlockSpec
 		srcIdx := make(map[srcSecKey]int, 32)
@@ -494,6 +562,18 @@ func (store *cachedStore) execRMWBatch(ctx context.Context, xc *xdsCache, rmwSeg
 		waveStart := pos
 		for pos < len(sectors) && pos-waveStart < halfSectors {
 			sec := &sectors[pos]
+			// Never pack two sub-sector-shifted overlapping physical sectors into the same wave.
+			overlapsWave := false
+			for k := waveStart; k < pos; k++ {
+				prev := sectors[k].physBase
+				if sec.physBase < prev+ioUnit && prev < sec.physBase+ioUnit {
+					overlapsWave = true
+					break
+				}
+			}
+			if overlapsWave {
+				break
+			}
 			var newBlks []xdsBlockSpec
 			var newSrcs []srcSecKey
 			for _, p := range sec.patches {
@@ -562,14 +642,20 @@ func (store *cachedStore) execRMWBatch(ctx context.Context, xc *xdsCache, rmwSeg
 			}
 		}
 
-		// Rank 1 -> 2 -> 3 -> 4 resource acquisition.
+		// Rank 1 -> 2 -> 2.5 -> 3 -> 4 resource acquisition.
 		pinned, err := store.pinOrPopulateBlocks(ctx, xc, blks)
 		if err != nil {
 			xc.releaseWaveBudget(waveGrant)
 			return err
 		}
+		physBases := make([]uint64, len(wave))
+		for i := range wave {
+			physBases[i] = wave[i].physBase
+		}
+		unlockRMW := acquireRMWSectorLocks(physBases, ioUnit)
 		st, err := xc.acquireStagingSlot(ctx)
 		if err != nil {
+			unlockRMW()
 			xc.unpinAll(pinned)
 			xc.releaseWaveBudget(waveGrant)
 			return err
@@ -577,6 +663,7 @@ func (store *cachedStore) execRMWBatch(ctx context.Context, xc *xdsCache, rmwSeg
 		cbuf, err := xc.acquireCPUBuf(ctx)
 		if err != nil {
 			xc.releaseStagingSlot(st)
+			unlockRMW()
 			xc.unpinAll(pinned)
 			xc.releaseWaveBudget(waveGrant)
 			return err
@@ -597,6 +684,10 @@ func (store *cachedStore) execRMWBatch(ctx context.Context, xc *xdsCache, rmwSeg
 			if !quarantineSlot && st.blob != 0 {
 				xc.releaseStagingSlot(st)
 				st = xdsStagingSlot{}
+			}
+			if unlockRMW != nil {
+				unlockRMW()
+				unlockRMW = nil
 			}
 			if waveGrant > 0 {
 				xc.releaseWaveBudget(waveGrant)
@@ -864,6 +955,8 @@ func (c *xdsCache) writeDeviceSubSectorRMW(ctx context.Context, dst *DeviceBuffe
 	if inSector+uint64(len(data)) > c.ioUnit || sectorBase+c.ioUnit > dst.Size {
 		return syscall.EINVAL
 	}
+	unlockRMW := acquireRMWSectorLocks([]uint64{uint64(dst.Ptr) + sectorBase}, c.ioUnit)
+	defer unlockRMW()
 	st, err := c.acquireStagingSlot(ctx)
 	if err != nil {
 		return err

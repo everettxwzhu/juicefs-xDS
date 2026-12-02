@@ -259,7 +259,7 @@ class JuiceFSLib(object):
 
     def __getattr__(self, n):
         fn = getattr(self.lib, n)
-        if n in ("jfs_init", "jfs_lseek", "jfs_register_device_buffer", "jfs_pread_device", "jfs_read_device"):
+        if n in ("jfs_init", "jfs_lseek", "jfs_device_io_unit", "jfs_register_device_buffer", "jfs_pread_device", "jfs_read_device"):
             fn.restype = c_int64
             fn.errcheck = check_error
         elif n.startswith("jfs"):
@@ -666,8 +666,36 @@ class Client(object):
         self.lib.free(buf)
         return res
 
+    def device_io_unit(self):
+        """Return the active xDS DMA alignment unit in bytes (e.g. 4096).
+
+        All device-memory read destinations require their backing DeviceBuffer registration to
+        cover the I/O-unit-rounded end offset ``aligned_device_size(buf_offset + length)``.
+        """
+        unit = getattr(self, '_device_io_unit', 0)
+        if unit > 0:
+            return unit
+        unit = int(self.lib.jfs_device_io_unit(c_int64(_tid()), c_int64(self.h)))
+        self._device_io_unit = unit
+        return unit
+
+    def aligned_device_size(self, nbytes):
+        """Return the minimum backing allocation/registration size for an xDS device buffer."""
+        n = int(nbytes)
+        if n < 0:
+            raise ValueError('nbytes must be non-negative')
+        if n == 0:
+            return 0
+        unit = self.device_io_unit()
+        return ((n + unit - 1) // unit) * unit
+
     def register_device_buffer(self, dev_mem, size=None):
         """Register caller-owned accelerator memory (raw address or tensor-like object) with xDS.
+
+        For best throughput and to avoid repeated control-plane registrations, allocate a long-lived
+        padded arena of ``client.aligned_device_size(total_bytes)`` bytes, register it once, and
+        read sub-views (including non-I/O-unit-sized tensors) into it via ``pread_device`` /
+        ``read_to_tensor``.
 
         When dev_mem is a tensor/array object, the returned DeviceBuffer retains a reference to it
         until unregister succeeds. Callers must ensure no conflicting device kernels access the
@@ -1038,6 +1066,19 @@ class _File(object):
         if hit is not None:
             dev_buf, base_off = hit
             return self.pread_device(dev_buf, length=req_len, file_offset=file_offset, buf_offset=base_off + buf_offset)
+        if req_len > 0 and getattr(self._client.lib, 'jfs_device_io_unit', None) is not None:
+            try:
+                io_unit = self._client.device_io_unit()
+            except OSError:
+                io_unit = 0
+            if io_unit > 0:
+                env_end = ((buf_offset + req_len + io_unit - 1) // io_unit) * io_unit
+                if env_end > nbytes:
+                    raise ValueError(
+                        f'tensor backing size ({nbytes} B) is smaller than required xDS I/O-unit '
+                        f'envelope ({env_end} B for io_unit={io_unit}); allocate and register a '
+                        f'padded arena of client.aligned_device_size(...) bytes and pass a view'
+                    )
         with self._client.register_device_buffer(tensor) as dev_buf:
             return self.pread_device(dev_buf, length=req_len, file_offset=file_offset, buf_offset=buf_offset)
 

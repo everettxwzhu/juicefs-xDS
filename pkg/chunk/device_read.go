@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"io"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -32,6 +33,13 @@ import (
 
 func (store *cachedStore) xdsCache() *xdsCache {
 	return store.xds
+}
+
+func (store *cachedStore) DeviceIOUnit() uint64 {
+	if xc := store.xdsCache(); xc != nil {
+		return xc.ioUnit
+	}
+	return 0
 }
 
 func (store *cachedStore) RegisterDeviceBuffer(devPtr uintptr, size uint64) (*DeviceBuffer, error) {
@@ -110,6 +118,12 @@ func (store *cachedStore) ReadDeviceBatch(ctx context.Context, reqs []DeviceRead
 	xc := store.xdsCache()
 	if xc == nil {
 		return syscall.ENOTSUP
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	if len(reqs) == 0 {
 		return nil
@@ -368,6 +382,9 @@ func (store *cachedStore) execAlignedTasks(ctx context.Context, xc *xdsCache, ta
 	// streaming whenever budget is exhausted so multi-caller deadlock is mathematically impossible.
 	const maxWaveBlocks = 64
 	for pos := 0; pos < len(groups); {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		rem := len(groups) - pos
 		waveGrant := xc.tryAcquireWaveBudget(min(rem, maxWaveBlocks))
 		if waveGrant >= 2 {
@@ -402,11 +419,15 @@ type alignedMissGroup struct {
 }
 
 func (store *cachedStore) execMissGroups(ctx context.Context, xc *xdsCache, groups []alignedMissGroup, maxW int, twoPhase bool) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	var (
 		entries             []*xdsEntry
 		wg                  sync.WaitGroup
 		errMu               sync.Mutex
 		firstErr            error
+		completed           atomic.Int64
 		workCtx, cancelWork = context.WithCancel(ctx)
 	)
 	if twoPhase {
@@ -437,7 +458,8 @@ func (store *cachedStore) execMissGroups(ctx context.Context, xc *xdsCache, grou
 		go func() {
 			defer wg.Done()
 			for idx := range jobs {
-				if workCtx.Err() != nil {
+				if err := workCtx.Err(); err != nil {
+					recordErr(err)
 					return
 				}
 				g := groups[idx]
@@ -448,6 +470,7 @@ func (store *cachedStore) execMissGroups(ctx context.Context, xc *xdsCache, grou
 				}
 				if twoPhase {
 					entries[idx] = e
+					completed.Add(1)
 					continue
 				}
 				var ops []xdsclient.IOOp
@@ -462,13 +485,34 @@ func (store *cachedStore) execMissGroups(ctx context.Context, xc *xdsCache, grou
 					recordErr(ioErr)
 					return
 				}
+				completed.Add(1)
 			}
 		}()
 	}
 	wg.Wait()
 
+	if firstErr == nil && completed.Load() != int64(len(groups)) {
+		if err := ctx.Err(); err != nil {
+			firstErr = err
+		} else {
+			firstErr = context.Canceled
+		}
+	}
 	if !twoPhase {
 		return firstErr
+	}
+	if firstErr == nil {
+		if err := ctx.Err(); err != nil {
+			firstErr = err
+		}
+	}
+	if firstErr == nil {
+		for _, e := range entries {
+			if e == nil {
+				firstErr = context.Canceled
+				break
+			}
+		}
 	}
 	if firstErr != nil {
 		if !xc.client.HasUncompletedDMA() {
@@ -554,6 +598,9 @@ func (e errLocalBCacheRead) Unwrap() error { return e.err }
 // streams from ObjectStorage directly into an xDS hugepage buffer without polluting bcache.
 // Acquires currentDownload BEFORE populateAndPin (global rank 1 -> 2 -> 4).
 func (store *cachedStore) populateXDSBlock(ctx context.Context, xc *xdsCache, key xdsBlockKey, objKey string, blockLen int) (*xdsEntry, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if e := xc.pin(key); e != nil {
 		return e, nil
 	}

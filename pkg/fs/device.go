@@ -54,6 +54,15 @@ func (fs *FileSystem) deviceStore() chunk.DeviceStore {
 	return ds
 }
 
+// DeviceIOUnit returns the required xDS DMA alignment unit in bytes (e.g. 4096),
+// or 0 if direct device DMA is not enabled on this FileSystem.
+func (fs *FileSystem) DeviceIOUnit() uint64 {
+	if ds := fs.deviceStore(); ds != nil {
+		return ds.DeviceIOUnit()
+	}
+	return 0
+}
+
 // RegisterDeviceBuffer pins caller-owned accelerator memory via xDS for zero-copy P2P DMA reads.
 // Hardware backend selection is negotiated transparently by xDS.
 func (fs *FileSystem) RegisterDeviceBuffer(devPtr uintptr, size uint64) (*chunk.DeviceBuffer, syscall.Errno) {
