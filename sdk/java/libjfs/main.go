@@ -1031,17 +1031,37 @@ func jfs_term(pid int64, h int64, terminate C.int) int32 {
 	m.Wait()
 
 	// Unregister any remaining device buffers registered through this handle.
+	// Retain any entry whose unregister fails (e.g. uncompleted DMA) and return the error
+	// instead of silently dropping registrations and letting callers recycle backing memory.
 	w.devMu.Lock()
-	leftoverBufs := make([]*chunk.DeviceBuffer, 0, len(w.devBufs))
+	type leftoverItem struct {
+		id  uint64
+		buf *chunk.DeviceBuffer
+	}
+	leftoverBufs := make([]leftoverItem, 0, len(w.devBufs))
 	for k, e := range w.devBufs {
 		if e != nil && e.buf != nil {
-			leftoverBufs = append(leftoverBufs, e.buf)
+			leftoverBufs = append(leftoverBufs, leftoverItem{id: k, buf: e.buf})
 		}
-		delete(w.devBufs, k)
 	}
 	w.devMu.Unlock()
-	for _, b := range leftoverBufs {
-		_ = w.UnregisterDeviceBuffer(b)
+
+	var firstUnregErr syscall.Errno
+	for _, it := range leftoverBufs {
+		eno := w.UnregisterDeviceBuffer(it.buf)
+		if eno == 0 {
+			w.devMu.Lock()
+			delete(w.devBufs, it.id)
+			w.devMu.Unlock()
+		} else {
+			logger.Errorf("jfs_term: failed to unregister device buffer %d: %s", it.id, eno)
+			if firstUnregErr == 0 {
+				firstUnregErr = eno
+			}
+		}
+	}
+	if firstUnregErr != 0 && terminate == 0 {
+		return errno(firstUnregErr)
 	}
 
 	fslock.Lock()
@@ -1078,6 +1098,9 @@ func jfs_term(pid int64, h int64, terminate C.int) int32 {
 		if err := remoteWriter.Push(); err != nil {
 			logger.Warnf("error pushing to RemoteWrite: %s", err)
 		}
+	}
+	if firstUnregErr != 0 {
+		return errno(firstUnregErr)
 	}
 	return 0
 }

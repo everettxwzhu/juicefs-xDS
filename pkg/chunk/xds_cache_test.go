@@ -50,6 +50,8 @@ type fakeXDSTransport struct {
 	freeCPUCalls atomic.Int64
 	ioDelay      time.Duration
 	faultErr     error
+	faultCh      chan struct{}
+	faultOnce    sync.Once
 	leakedDMA    atomic.Bool
 	failNextExec bool
 }
@@ -69,6 +71,7 @@ func newFakeXDSTransport(blobSize, ioUnit uint64, blobCount int) *fakeXDSTranspo
 		fakeMem:     make(map[uintptr][]byte),
 		blobs:       make(map[uintptr][]byte),
 		buffers:     make(map[uint64][]byte),
+		faultCh:     make(chan struct{}),
 	}
 }
 
@@ -88,6 +91,16 @@ func (f *fakeXDSTransport) Faulted() error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.faultErr
+}
+func (f *fakeXDSTransport) FaultCh() <-chan struct{} { return f.faultCh }
+func (f *fakeXDSTransport) triggerFault(err error) {
+	f.leakedDMA.Store(true)
+	f.mu.Lock()
+	if f.faultErr == nil {
+		f.faultErr = err
+	}
+	f.mu.Unlock()
+	f.faultOnce.Do(func() { close(f.faultCh) })
 }
 func (f *fakeXDSTransport) HasUncompletedDMA() bool { return f.leakedDMA.Load() }
 func (f *fakeXDSTransport) Close() error            { return nil }
@@ -166,8 +179,9 @@ func (f *fakeXDSTransport) ExecOps(ops []xdsclient.IOOp, timeout time.Duration) 
 	defer f.mu.Unlock()
 	if f.failNextExec {
 		f.failNextExec = false
-		f.faultErr = xdsclient.ErrTimeout
 		f.leakedDMA.Store(true)
+		f.faultErr = xdsclient.ErrTimeout
+		f.faultOnce.Do(func() { close(f.faultCh) })
 		return xdsclient.ErrTimeout
 	}
 	if f.faultErr != nil {
@@ -959,4 +973,162 @@ func TestXDSQuarantineOnTimedOutDMA(t *testing.T) {
 	if got := tr.freeCPUCalls.Load(); got != int64(totalCPUs-1) {
 		t.Fatalf("expected FreeCPUBuffer to skip quarantined buffer (want %d frees, got %d)", totalCPUs-1, got)
 	}
+}
+
+// TestXDSFaultWakesBlockedSlotAndCPUBufWaiters reproduces P1-2:
+//  1. With 1 data slot, when miss #1 times out and quarantines the sole slot, a blocked miss #2
+//     waiting in acquireSlot() must wake immediately with ErrTimeout (no hang, no external cancel).
+//  2. When all CPU buffers are exhausted/quarantined, a blocked acquireCPUBuf() must wake
+//     immediately upon session fault.
+//  3. A multi-miss ReadDeviceBatch on a 1-slot cache must return promptly when miss #1 faults.
+func TestXDSFaultWakesBlockedSlotAndCPUBufWaiters(t *testing.T) {
+	const blockSize = 64 << 10
+	newOneSlotStore := func() (*cachedStore, *fakeXDSTransport, *xdsCache) {
+		storage, err := object.CreateStorage("mem", "", "", "", "")
+		if err != nil {
+			t.Fatalf("CreateStorage: %v", err)
+		}
+		conf := Config{
+			BlockSize:      blockSize,
+			Compress:       "none",
+			CacheSize:      192 << 10, // 3 slots = 2 reserved + 1 data slot
+			CacheFullBlock: true,
+			CacheEviction:  EvictionLRU,
+			MaxUpload:      4,
+			MaxDownload:    2, // cpuPoolCap = 2
+			GetTimeout:     5 * time.Second,
+			PutTimeout:     5 * time.Second,
+			BufferSize:     32 << 20,
+		}
+		conf.SelfCheck("test-p1-2-fault")
+		s := NewCachedStore(storage, conf, nil).(*cachedStore)
+		tr := newFakeXDSTransport(192<<10, 4096, 1)
+		xc, err := newXDSCacheWithTransport(tr, &conf, newCacheManagerMetrics(nil))
+		if err != nil {
+			t.Fatalf("newXDSCacheWithTransport: %v", err)
+		}
+		s.bcache = xc
+		return s, tr, xc
+	}
+
+	// Case A: 1 data slot quarantined by miss #1 timeout wakes miss #2 sleeping in acquireSlot().
+	t.Run("slot_waiter_wakes_on_fault", func(t *testing.T) {
+		store, tr, xc := newOneSlotStore()
+		defer store.Close()
+
+		inFill := make(chan struct{})
+		releaseFill := make(chan struct{})
+		err1Ch := make(chan error, 1)
+		go func() {
+			_, err := xc.populateAndPin(context.Background(), "k1", blockSize, func(_ context.Context, cbuf *xdsCPUBuf) error {
+				close(inFill)
+				<-releaseFill
+				clear(cbuf.buf.Data[:blockSize])
+				return nil
+			})
+			err1Ch <- err
+		}()
+		<-inFill
+
+		// Miss #2 blocks in acquireSlot() because the sole data slot is held by miss #1.
+		err2Ch := make(chan error, 1)
+		go func() {
+			_, err := xc.populateAndPin(context.Background(), "k2", blockSize, func(_ context.Context, cbuf *xdsCPUBuf) error {
+				clear(cbuf.buf.Data[:blockSize])
+				return nil
+			})
+			err2Ch <- err
+		}()
+		time.Sleep(20 * time.Millisecond)
+
+		// Now inject DMA timeout on miss #1's OpWrite (quarantines the sole slot!).
+		tr.mu.Lock()
+		tr.failNextExec = true
+		tr.mu.Unlock()
+		close(releaseFill)
+
+		for i, ch := range []chan error{err1Ch, err2Ch} {
+			select {
+			case err := <-ch:
+				if !errors.Is(err, xdsclient.ErrTimeout) {
+					t.Fatalf("miss %d expected ErrTimeout, got %v", i+1, err)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatalf("miss %d hung permanently after sole slot was quarantined on fault", i+1)
+			}
+		}
+	})
+
+	// Case B: All CPU buffers held/quarantined -> blocked acquireCPUBuf() wakes on session fault.
+	t.Run("cpubuf_waiter_wakes_on_fault", func(t *testing.T) {
+		store, tr, xc := newOneSlotStore()
+		defer store.Close()
+
+		b1, err := xc.acquireCPUBuf(context.Background())
+		if err != nil {
+			t.Fatalf("acquire b1: %v", err)
+		}
+		b2, err := xc.acquireCPUBuf(context.Background())
+		if err != nil {
+			t.Fatalf("acquire b2: %v", err)
+		}
+
+		waitErrCh := make(chan error, 1)
+		go func() {
+			_, err := xc.acquireCPUBuf(context.Background())
+			waitErrCh <- err
+		}()
+		time.Sleep(20 * time.Millisecond)
+
+		// Quarantine both CPU buffers and fault the session without returning any buffer to cpuPool.
+		b1.quarantine()
+		b2.quarantine()
+		tr.triggerFault(xdsclient.ErrTimeout)
+		b1.release()
+		b2.release()
+
+		select {
+		case err := <-waitErrCh:
+			if !errors.Is(err, xdsclient.ErrTimeout) {
+				t.Fatalf("expected ErrTimeout for blocked acquireCPUBuf, got %v", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("acquireCPUBuf hung permanently when all CPU buffers were quarantined on fault")
+		}
+	})
+
+	// Case C: Multi-miss ReadDeviceBatch cancels blocked peer workers and returns promptly on fault.
+	t.Run("batch_cancels_peer_workers_on_fault", func(t *testing.T) {
+		store, tr, _ := newOneSlotStore()
+		defer store.Close()
+
+		writeTestSlice(t, store, 950, bytes.Repeat([]byte{0x12}, blockSize))
+		writeTestSlice(t, store, 951, bytes.Repeat([]byte{0x34}, blockSize))
+		_, ptr := tr.allocVRAM(2 * blockSize)
+		dbuf, err := store.RegisterDeviceBuffer(ptr, 2*blockSize)
+		if err != nil {
+			t.Fatalf("RegisterDeviceBuffer: %v", err)
+		}
+		defer store.UnregisterDeviceBuffer(dbuf)
+
+		tr.mu.Lock()
+		tr.failNextExec = true
+		tr.mu.Unlock()
+
+		done := make(chan error, 1)
+		go func() {
+			done <- store.ReadDeviceBatch(context.Background(), []DeviceReadReq{
+				{SliceID: 950, SliceLen: blockSize, SliceOff: 0, Len: blockSize, Dst: dbuf, DstOff: 0},
+				{SliceID: 951, SliceLen: blockSize, SliceOff: 0, Len: blockSize, Dst: dbuf, DstOff: blockSize},
+			})
+		}()
+		select {
+		case err := <-done:
+			if !errors.Is(err, xdsclient.ErrTimeout) {
+				t.Fatalf("expected ErrTimeout from ReadDeviceBatch, got %v", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("ReadDeviceBatch hung in wg.Wait after first worker faulted")
+		}
+	})
 }

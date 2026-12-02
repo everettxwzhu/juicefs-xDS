@@ -26,6 +26,7 @@ import six
 import struct
 import threading
 import time
+import weakref
 from ctypes import *
 
 # pkg/vfs/helpers.go
@@ -150,12 +151,30 @@ def _extract_device_memory(obj, size=None):
     raise TypeError(f'unsupported device memory object: {type(obj).__name__}')
 
 
+_QUARANTINED_LOCK = threading.Lock()
+# Retains backing tensor/array owners for device buffer registrations whose native unregister
+# failed (e.g. uncompleted DMA) so GC/allocators cannot recycle memory while DMA may still run.
+_QUARANTINED_OWNERS = {}
+
+
+def _quarantine_owner(handle, owner):
+    if owner is not None:
+        with _QUARANTINED_LOCK:
+            _QUARANTINED_OWNERS[int(handle)] = owner
+
+
+def _release_quarantined_owner(handle):
+    with _QUARANTINED_LOCK:
+        _QUARANTINED_OWNERS.pop(int(handle), None)
+
+
 class DeviceBuffer(object):
     """A registered accelerator device memory region backed by xDS P2P DMA.
 
     When registered from a tensor/array object, DeviceBuffer retains a strong reference
     to that owner until unregister succeeds so the backing memory cannot be garbage-collected
-    or recycled by an allocator while registered.
+    or recycled by an allocator while registered. If unregister fails during finalization or
+    Client.close(), the owner is transferred to a process-level quarantine until confirmed free.
 
     Synchronization contract: callers must ensure no conflicting accelerator kernels access
     the target byte range while a device read is in flight (synchronize prior device writes
@@ -168,12 +187,17 @@ class DeviceBuffer(object):
         self.ptr = int(ptr)
         self.size = int(size)
         self.closed = False
+        self._quarantined = False
 
     def __enter__(self):
         return self
 
     def __exit__(self, exc_type, exc_value, traceback):
         self.close()
+
+    def _quarantine(self):
+        self._quarantined = True
+        _quarantine_owner(self.handle, self._owner)
 
     def close(self):
         """Unregister this device buffer from xDS. Propagates OSError on failure so caller can retry."""
@@ -183,14 +207,24 @@ class DeviceBuffer(object):
             self._client.lib.jfs_unregister_device_buffer(
                 c_int64(_tid()), c_int64(self._client.h), c_uint64(self.handle)
             )
+            _release_quarantined_owner(self.handle)
+            self._quarantined = False
+            self.closed = True
+            self._owner = None
+            return
+        # Client handle is already closed without confirmed unregister: quarantine owner.
+        if self._owner is not None:
+            self._quarantine()
         self.closed = True
         self._owner = None
 
     def __del__(self):
+        if self.closed:
+            return
         try:
             self.close()
         except Exception:
-            pass
+            self._quarantine()
 
 def _tid():
     return threading.current_thread().ident
@@ -304,9 +338,13 @@ class Client(object):
         kwargs["rootGroup"] = ''.join(grp.getgrgid(gid).gr_name for gid in supergids)
         jsonConf = json.dumps(kwargs, sort_keys=True)
         self.h = self.lib.jfs_init(0, 0, name.encode(), jsonConf.encode(), user.pw_name.encode(), ','.join(groups).encode(), superuser.pw_name.encode(), b'')
+        self._dev_bufs = weakref.WeakSet()
 
     def __del__(self):
-        self.close(terminate=False)
+        try:
+            self.close(terminate=False)
+        except Exception:
+            pass
 
     def close(self, terminate=False):
         """Close the JuiceFS client.
@@ -317,8 +355,25 @@ class Client(object):
                        flush and keep the filesystem cached for reuse.
         """
         if hasattr(self, 'h') and self.h:
-            self.lib.jfs_term(c_int64(_tid()), c_int64(self.h), 1 if terminate else 0)
+            unreg_err = None
+            for buf in list(getattr(self, '_dev_bufs', ())):
+                if not buf.closed:
+                    try:
+                        buf.close()
+                    except OSError as e:
+                        buf._quarantine()
+                        if unreg_err is None:
+                            unreg_err = e
+            try:
+                self.lib.jfs_term(c_int64(_tid()), c_int64(self.h), 1 if terminate else 0)
+            except OSError:
+                for buf in list(getattr(self, '_dev_bufs', ())):
+                    if not buf.closed:
+                        buf._quarantine()
+                raise
             self.h = 0
+            if unreg_err is not None:
+                raise unreg_err
 
     def stat(self, path):
         """Get the status of a file or a directory."""
@@ -613,7 +668,11 @@ class Client(object):
         ptr, nbytes = _extract_device_memory(dev_mem, size)
         handle = self.lib.jfs_register_device_buffer(c_int64(_tid()), c_int64(self.h), c_uint64(ptr), c_uint64(nbytes))
         owner = None if isinstance(dev_mem, int) else dev_mem
-        return DeviceBuffer(self, handle, ptr, nbytes, owner=owner)
+        buf = DeviceBuffer(self, handle, ptr, nbytes, owner=owner)
+        if not hasattr(self, '_dev_bufs') or self._dev_bufs is None:
+            self._dev_bufs = weakref.WeakSet()
+        self._dev_bufs.add(buf)
+        return buf
 
     def pread_device_batch(self, reqs):
         """Execute a batch of (file_obj, file_offset, dev_buf, buf_offset, length) device reads.

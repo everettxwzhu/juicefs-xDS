@@ -92,6 +92,7 @@ func Connect(cfg Config) (*Client, error)                              { return 
 func (c *Client) Meta() Metadata                                       { return Metadata{} }
 func (c *Client) DirectEnabled() bool                                  { return false }
 func (c *Client) Faulted() error                                       { return nil }
+func (c *Client) FaultCh() <-chan struct{}                             { return nil }
 func (c *Client) HasUncompletedDMA() bool                              { return false }
 func (c *Client) Close() error                                         { return nil }
 func (c *Client) RegisterDeviceBuffer(uintptr, uint64) (uint64, error) { return 0, ErrUnsupported }

@@ -321,10 +321,12 @@ func (store *cachedStore) execAlignedTasks(ctx context.Context, xc *xdsCache, ta
 	store.cacheMissBytes.Add(float64(missByte))
 
 	var (
-		wg       sync.WaitGroup
-		errMu    sync.Mutex
-		firstErr error
+		wg                  sync.WaitGroup
+		errMu               sync.Mutex
+		firstErr            error
+		workCtx, cancelWork = context.WithCancel(ctx)
 	)
+	defer cancelWork()
 	recordErr := func(err error) {
 		if err == nil {
 			return
@@ -334,6 +336,8 @@ func (store *cachedStore) execAlignedTasks(ctx context.Context, xc *xdsCache, ta
 			firstErr = err
 		}
 		errMu.Unlock()
+		// Cancel peer workers waiting on slots/CPU buffers/downloads (already-submitted DMA stays quarantined).
+		cancelWork()
 	}
 
 	// Run already-pinned cache hits concurrently with miss population, releasing their pins as
@@ -372,13 +376,10 @@ func (store *cachedStore) execAlignedTasks(ctx context.Context, xc *xdsCache, ta
 		go func() {
 			defer wg.Done()
 			for g := range jobs {
-				errMu.Lock()
-				aborted := firstErr != nil
-				errMu.Unlock()
-				if aborted {
+				if workCtx.Err() != nil {
 					return
 				}
-				e, err := store.populateXDSBlock(ctx, xc, g.key, g.blockLen)
+				e, err := store.populateXDSBlock(workCtx, xc, g.key, g.blockLen)
 				if err != nil {
 					recordErr(err)
 					return

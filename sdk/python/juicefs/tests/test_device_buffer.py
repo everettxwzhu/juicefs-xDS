@@ -164,6 +164,41 @@ class TestDeviceBufferSDK(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.cli_a.register_device_buffer(cpu_t)
 
+    def test_failed_unregister_quarantines_owner_on_del(self):
+        # P1-3 path A: DeviceBuffer.__del__ after failed unregister must quarantine owner.
+        t = DummyTensor(0x700000, 8192)
+        ref = weakref.ref(t)
+        buf = self.cli_a.register_device_buffer(t)
+        hid = buf.handle
+        del t
+        self.lib.fail_next_unregister = True
+        try:
+            del buf
+            gc.collect()
+            self.assertIn(hid, self.lib.handles[self.cli_a.h])
+            self.assertIsNotNone(ref(), "tensor owner was GC'd after __del__ failed unregister")
+        finally:
+            jfs._release_quarantined_owner(hid)
+
+    def test_failed_unregister_quarantines_owner_on_client_close(self):
+        # P1-3 path B: Client.close() + subsequent buf.close() after failed unregister must keep owner alive.
+        t = DummyTensor(0x800000, 8192)
+        ref = weakref.ref(t)
+        buf = self.cli_a.register_device_buffer(t)
+        hid = buf.handle
+        del t
+        self.lib.fail_next_unregister = True
+        try:
+            with self.assertRaises(OSError):
+                self.cli_a.close(terminate=False)
+            buf.close()
+            del buf
+            gc.collect()
+            self.assertIn(hid, self.lib.handles[101])
+            self.assertIsNotNone(ref(), "tensor owner was GC'd after Client.close() failed unregister")
+        finally:
+            jfs._release_quarantined_owner(hid)
+
 
 if __name__ == "__main__":
     unittest.main()

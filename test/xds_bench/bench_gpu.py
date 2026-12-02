@@ -93,6 +93,21 @@ class CudaGPU:
         self._call("cuMemcpyHtoDAsync_v2", [C.c_uint64, C.c_void_p, C.c_size_t, C.c_void_p],
                    dst_ptr, C.c_void_p(src_ptr), size, st)
 
+    def create_event(self):
+        ev = C.c_void_p()
+        self._call("cuEventCreate", [C.POINTER(C.c_void_p), C.c_uint], C.byref(ev), 2)  # CU_EVENT_DISABLE_TIMING
+        return ev
+
+    def destroy_event(self, ev):
+        if ev:
+            self._call("cuEventDestroy_v2", [C.c_void_p], ev)
+
+    def event_record(self, ev, st):
+        self._call("cuEventRecord", [C.c_void_p, C.c_void_p], ev, st)
+
+    def event_sync(self, ev):
+        self._call("cuEventSynchronize", [C.c_void_p], ev)
+
     def alloc_pinned(self, size: int) -> int:
         ptr = C.c_void_p()
         self._call("cuMemHostAlloc", [C.POINTER(C.c_void_p), C.c_size_t, C.c_uint], C.byref(ptr), size, 0)
@@ -693,8 +708,11 @@ def run_benchmarks(gpu: CudaGPU, meta_url: str, service: str, fuse_mp: str, sdk_
 
     xds_pids = find_daemon_pids(f"xds_service --service-name {service}")
     fuse_pids = find_daemon_pids(f"juicefs mount.*{fuse_mp}") if fuse_mp else []
+    assert xds_pids, f"could not locate xds_service PID for --service-name {service}"
+    if fuse_mp and os.path.isdir(os.path.join(fuse_mp, "bench")):
+        assert fuse_pids, f"could not locate FUSE daemon PID for {fuse_mp}"
 
-    def measure_series(iters_fn, total_bytes: int, reps: int, prep_fn=None, cleanup_fn=None, daemon_pids=()):
+    def measure_series(iters_fn, total_bytes: int, reps: int, prep_fn=None, cleanup_fn=None, daemon_pids=(), expect_daemon: bool = False):
         lats = []
         cli_cpus = []
         svc_cpus = []
@@ -720,7 +738,12 @@ def run_benchmarks(gpu: CudaGPU, meta_url: str, service: str, fuse_mp: str, sdk_
         p99 = pct(lats_sorted, 0.99)
         gib_s = (total_bytes / (1 << 30)) / med
         cli_pct = 100.0 * statistics.median(cli_cpus) / med if med > 0 else 0.0
-        svc_pct = 100.0 * statistics.median(svc_cpus) / med if med > 0 else 0.0
+        if expect_daemon and not daemon_pids:
+            svc_pct = None
+            tot_pct = None
+        else:
+            svc_pct = round(100.0 * statistics.median(svc_cpus) / med, 1) if med > 0 else 0.0
+            tot_pct = round(cli_pct + svc_pct, 1)
         return {
             "bytes": total_bytes,
             "reps": reps,
@@ -729,8 +752,8 @@ def run_benchmarks(gpu: CudaGPU, meta_url: str, service: str, fuse_mp: str, sdk_
             "p99_s": round(p99, 6),
             "gib_per_s": round(gib_s, 3),
             "client_cpu_pct": round(cli_pct, 1),
-            "service_cpu_pct": round(svc_pct, 1),
-            "total_cpu_pct": round(cli_pct + svc_pct, 1),
+            "service_cpu_pct": svc_pct,
+            "total_cpu_pct": tot_pct,
         }
 
     try:
@@ -755,9 +778,9 @@ def run_benchmarks(gpu: CudaGPU, meta_url: str, service: str, fuse_mp: str, sdk_
 
                 # Sequential 64M, 256M, 1G
                 for label, sz, warm_reps, cold_reps in [
-                    ("seq_64M", 64 << 20, 20, 5),
-                    ("seq_256M", 256 << 20, 15, 5),
-                    ("seq_1G", 1 << 30, 7, 3),
+                    ("seq_64M", 64 << 20, 30, 5),
+                    ("seq_256M", 256 << 20, 20, 5),
+                    ("seq_1G", 1 << 30, 10, 3),
                 ]:
                     p = f"/bench/{label}.bin"
                     def prep_cold(path=p):
@@ -770,22 +793,25 @@ def run_benchmarks(gpu: CudaGPU, meta_url: str, service: str, fuse_mp: str, sdk_
                         prep_fn=prep_cold,
                         cleanup_fn=lambda f: f.close(),
                         daemon_pids=xds_pids,
+                        expect_daemon=True,
                     )
                     results["jfs_xds_cold"][label] = row_cold
                     print(f"  xDS COLD {label}: {row_cold['gib_per_s']:.3f} GiB/s "
                           f"(med={row_cold['median_s']*1e3:.2f} ms, p95={row_cold['p95_s']*1e3:.2f} ms, "
                           f"cli={row_cold['client_cpu_pct']:.0f}% svc={row_cold['service_cpu_pct']:.0f}%)", flush=True)
 
-                    # Warm (already cached in xDS NVMe after cold run!)
+                    # Warm: explicitly verify 100% cache hit residency before timing!
                     with xds_cli.open(p, "rb", buffering=0) as f:
                         assert f.pread_device(dev_buf, length=sz, file_offset=0, buf_offset=0) == sz
+                        wchk = xds_cli.warmup(p, check=True)
+                        assert wchk.get("Locations", {}).get(f"xds:{service}", 0) == sz, f"warm check failed for {p}: {wchk}"
                         row = measure_series(
                             lambda: f.pread_device(dev_buf, length=sz, file_offset=0, buf_offset=0),
-                            sz, warm_reps, daemon_pids=xds_pids,
+                            sz, warm_reps, daemon_pids=xds_pids, expect_daemon=True,
                         )
                     results["jfs_xds_warm"][label] = row
                     print(f"  xDS WARM {label}: {row['gib_per_s']:.3f} GiB/s "
-                          f"(med={row['median_s']*1e3:.2f} ms, p95={row['p95_s']*1e3:.2f} ms, "
+                          f"(med={row['median_s']*1e3:.2f} ms, p95={row['p95_s']*1e3:.2f} ms, p99={row['p99_s']*1e3:.2f} ms, "
                           f"cli={row['client_cpu_pct']:.0f}% svc={row['service_cpu_pct']:.0f}%)", flush=True)
 
                 # Multi-block batch: 64 x 4 MiB across 16 files
@@ -797,7 +823,11 @@ def run_benchmarks(gpu: CudaGPU, meta_url: str, service: str, fuse_mp: str, sdk_
                         foff = (idx // 16) * (4 << 20)
                         batch_reqs.append((blk_files[fi], foff, dev_buf, idx * (4 << 20), 4 << 20))
                     assert xds_cli.pread_device_batch(batch_reqs) == [4 << 20] * 64
-                    row = measure_series(lambda: xds_cli.pread_device_batch(batch_reqs), 256 << 20, 15, daemon_pids=xds_pids)
+                    for i in range(16):
+                        bchk = xds_cli.warmup(f"/bench/blk_{i}.bin", check=True)
+                        assert bchk.get("Locations", {}).get(f"xds:{service}", 0) == (16 << 20), f"blk_{i} not warm: {bchk}"
+                    row = measure_series(lambda: xds_cli.pread_device_batch(batch_reqs), 256 << 20, 20,
+                                         daemon_pids=xds_pids, expect_daemon=True)
                     results["jfs_xds_warm"]["batch_64x4M"] = row
                     print(f"  xDS WARM batch_64x4M: {row['gib_per_s']:.3f} GiB/s "
                           f"(med={row['median_s']*1e3:.2f} ms, p95={row['p95_s']*1e3:.2f} ms, "
@@ -809,17 +839,20 @@ def run_benchmarks(gpu: CudaGPU, meta_url: str, service: str, fuse_mp: str, sdk_
                 # Small random batch: 256 x 64 KiB and 256 x 256 KiB (from warm /bench/seq_256M.bin)
                 with xds_cli.open("/bench/seq_256M.bin", "rb", buffering=0) as f256:
                     assert f256.pread_device(dev_buf, length=256 << 20, file_offset=0, buf_offset=0) == (256 << 20)
+                    rchk = xds_cli.warmup("/bench/seq_256M.bin", check=True)
+                    assert rchk.get("Locations", {}).get(f"xds:{service}", 0) == (256 << 20), f"seq_256M not warm: {rchk}"
                     for name, offs, bsz in [
                         ("rand_256x64K", rand64k_offs, 64 << 10),
                         ("rand_256x256K", rand256k_offs, 256 << 10),
                     ]:
                         reqs = [(f256, off, dev_buf, i * bsz, bsz) for i, off in enumerate(offs)]
                         assert xds_cli.pread_device_batch(reqs) == [bsz] * len(offs)
-                        row = measure_series(lambda r=reqs: xds_cli.pread_device_batch(r), len(offs) * bsz, 20, daemon_pids=xds_pids)
+                        row = measure_series(lambda r=reqs: xds_cli.pread_device_batch(r), len(offs) * bsz, 30,
+                                             daemon_pids=xds_pids, expect_daemon=True)
                         row["iops"] = round(len(offs) / row["median_s"], 1)
                         results["jfs_xds_warm"][name] = row
                         print(f"  xDS WARM {name}: {row['gib_per_s']:.3f} GiB/s "
-                              f"({row['iops']:.0f} IOPS, med={row['median_s']*1e3:.2f} ms, "
+                              f"({row['iops']:.0f} IOPS, med={row['median_s']*1e3:.2f} ms, p95={row['p95_s']*1e3:.2f} ms, "
                               f"cli={row['client_cpu_pct']:.0f}% svc={row['service_cpu_pct']:.0f}%)", flush=True)
         finally:
             xds_cli.close(terminate=True)
@@ -913,20 +946,21 @@ def run_benchmarks(gpu: CudaGPU, meta_url: str, service: str, fuse_mp: str, sdk_
                 print(f"  SDK+Pinned(Sync) {name}: {row['gib_per_s']:.3f} GiB/s "
                       f"({row['iops']:.0f} IOPS, med={row['median_s']*1e3:.2f} ms)", flush=True)
 
-            # --- Baseline 4: Strong Fair Baseline (8 Worker Threads + Double-Buffered Pinned + Async CUDA Streams) ---
-            print("\n=== Benchmarking: Baseline 4 (Fair 8-Thread Pipelined Double-Buffered Async Pinned H2D) ===", flush=True)
+            # --- Baseline 4: Strong Fair Baseline (8 Worker Threads + Per-Slot Event Double-Buffered Async Pinned H2D) ---
+            print("\n=== Benchmarking: Baseline 4 (Fair 8-Thread Per-Slot Event Double-Buffered Async Pinned H2D) ===", flush=True)
             n_workers = 8
             streams = [gpu.create_stream() for _ in range(n_workers)]
-            # Each worker gets two 8 MiB pinned buffers (16 MiB per worker = 128 MiB slice inside pinned_ptr)
+            # Two CUDA Events per worker (one per pinned buffer slot) so reusing slot k&1 waits ONLY
+            # for copy k-2 while copy k-1 continues overlapping with sdk_pread_raw!
+            slot_events = [(gpu.create_event(), gpu.create_event()) for _ in range(n_workers)]
             pipe_blk = 8 << 20
             try:
                 with ThreadPoolExecutor(max_workers=n_workers) as pool:
-                    # Sequential 64M, 256M, 1G: 8 threads reading disjoint 8 MiB stripes with double-buffered async H2D
+                    # Sequential 64M, 256M, 1G: 8 threads reading disjoint 8 MiB stripes with per-slot event overlap
                     for label, sz, reps in [("seq_64M", 64 << 20, 7), ("seq_256M", 256 << 20, 7), ("seq_1G", 1 << 30, 5)]:
                         p = f"/bench/{label}.bin"
                         def prep_sdk_multi(path=p):
                             drop_os_caches()
-                            # Separate open handle per worker avoids f.Mutex contention inside pkg/fs.File.Pread!
                             return [sdk_cli.open(path, "rb", buffering=0) for _ in range(n_workers)]
                         def cleanup_sdk_multi(fs_list):
                             for f in fs_list:
@@ -937,6 +971,7 @@ def run_benchmarks(gpu: CudaGPU, meta_url: str, service: str, fuse_mp: str, sdk_
                             def worker(wid):
                                 gpu.set_current()
                                 st = streams[wid]
+                                evs = slot_events[wid]
                                 fd = fs_list[wid]._file.fd
                                 base_off = wid * per_w
                                 buf_a = pinned_ptr + (wid * 2) * pipe_blk
@@ -946,12 +981,12 @@ def run_benchmarks(gpu: CudaGPU, meta_url: str, service: str, fuse_mp: str, sdk_
                                 idx = 0
                                 while pos < per_w:
                                     take = min(pipe_blk, per_w - pos)
-                                    cur_buf = bufs[idx & 1]
+                                    slot = idx & 1
                                     if idx >= 2:
-                                        # Wait only for the prior async H2D on the buffer slot we are about to reuse
-                                        gpu.stream_sync(st)
-                                    sdk_pread_raw(fd, cur_buf, base_off + pos, take)
-                                    gpu.htod_async(vram_ptr + base_off + pos, cur_buf, take, st)
+                                        gpu.event_sync(evs[slot])
+                                    sdk_pread_raw(fd, bufs[slot], base_off + pos, take)
+                                    gpu.htod_async(vram_ptr + base_off + pos, bufs[slot], take, st)
+                                    gpu.event_record(evs[slot], st)
                                     pos += take
                                     idx += 1
                                 gpu.stream_sync(st)
@@ -963,22 +998,24 @@ def run_benchmarks(gpu: CudaGPU, meta_url: str, service: str, fuse_mp: str, sdk_
                         print(f"  SDK+AsyncPipe(8T) {label}: {row['gib_per_s']:.3f} GiB/s "
                               f"(med={row['median_s']*1e3:.2f} ms, cpu={row['total_cpu_pct']:.0f}%)", flush=True)
 
-                    # Multi-block batch 64x4M: 8 concurrent workers reading across 16 files + async H2D
+                    # Multi-block batch 64x4M: 8 concurrent workers reading across 16 files + per-slot event async H2D
                     def sdk_batch_pipelined(blk_files):
                         def worker(wid):
                             gpu.set_current()
                             st = streams[wid]
+                            evs = slot_events[wid]
                             buf_a = pinned_ptr + (wid * 2) * pipe_blk
                             buf_b = buf_a + pipe_blk
                             bufs = (buf_a, buf_b)
                             for k, idx in enumerate(range(wid, 64, n_workers)):
                                 fi = idx % 16
                                 foff = (idx // 16) * (4 << 20)
-                                cur_buf = bufs[k & 1]
+                                slot = k & 1
                                 if k >= 2:
-                                    gpu.stream_sync(st)
-                                sdk_pread_raw(blk_files[fi]._file.fd, cur_buf, foff, 4 << 20)
-                                gpu.htod_async(vram_ptr + idx * (4 << 20), cur_buf, 4 << 20, st)
+                                    gpu.event_sync(evs[slot])
+                                sdk_pread_raw(blk_files[fi]._file.fd, bufs[slot], foff, 4 << 20)
+                                gpu.htod_async(vram_ptr + idx * (4 << 20), bufs[slot], 4 << 20, st)
+                                gpu.event_record(evs[slot], st)
                             gpu.stream_sync(st)
                         futs = [pool.submit(worker, w) for w in range(n_workers)]
                         for ft in futs:
@@ -988,7 +1025,7 @@ def run_benchmarks(gpu: CudaGPU, meta_url: str, service: str, fuse_mp: str, sdk_
                     print(f"  SDK+AsyncPipe(8T) batch_64x4M: {row['gib_per_s']:.3f} GiB/s "
                           f"(med={row['median_s']*1e3:.2f} ms, cpu={row['total_cpu_pct']:.0f}%)", flush=True)
 
-                    # Random 256x64K & 256x256K: 8 concurrent workers with independent handles + async H2D
+                    # Random 256x64K & 256x256K: 8 concurrent workers with independent handles + per-slot event async H2D
                     for name, offs, bsz in [
                         ("rand_256x64K", rand64k_offs, 64 << 10),
                         ("rand_256x256K", rand256k_offs, 256 << 10),
@@ -1000,16 +1037,18 @@ def run_benchmarks(gpu: CudaGPU, meta_url: str, service: str, fuse_mp: str, sdk_
                             def worker(wid):
                                 gpu.set_current()
                                 st = streams[wid]
+                                evs = slot_events[wid]
                                 fd = fs_list[wid]._file.fd
                                 buf_a = pinned_ptr + (wid * 2) * pipe_blk
                                 buf_b = buf_a + pipe_blk
                                 bufs = (buf_a, buf_b)
                                 for k, i in enumerate(range(wid, len(o), n_workers)):
-                                    cur_buf = bufs[k & 1]
+                                    slot = k & 1
                                     if k >= 2:
-                                        gpu.stream_sync(st)
-                                    sdk_pread_raw(fd, cur_buf, o[i], b)
-                                    gpu.htod_async(vram_ptr + i * b, cur_buf, b, st)
+                                        gpu.event_sync(evs[slot])
+                                    sdk_pread_raw(fd, bufs[slot], o[i], b)
+                                    gpu.htod_async(vram_ptr + i * b, bufs[slot], b, st)
+                                    gpu.event_record(evs[slot], st)
                                 gpu.stream_sync(st)
                             futs = [pool.submit(worker, w) for w in range(n_workers)]
                             for ft in futs:
@@ -1021,6 +1060,9 @@ def run_benchmarks(gpu: CudaGPU, meta_url: str, service: str, fuse_mp: str, sdk_
                         print(f"  SDK+AsyncPipe(8T) {name}: {row['gib_per_s']:.3f} GiB/s "
                               f"({row['iops']:.0f} IOPS, med={row['median_s']*1e3:.2f} ms, cpu={row['total_cpu_pct']:.0f}%)", flush=True)
             finally:
+                for ev0, ev1 in slot_events:
+                    gpu.destroy_event(ev0)
+                    gpu.destroy_event(ev1)
                 for st in streams:
                     gpu.destroy_stream(st)
         finally:
@@ -1137,12 +1179,20 @@ def main():
     ap.add_argument("--fuse-mp", default="/mnt/jfs-fuse-mp")
     ap.add_argument("--sdk-cache-dir", default="/mnt/jfs-ext4-data/sdk-cache")
     ap.add_argument("--mode", choices=["correctness", "bench", "all"], default="all")
+    ap.add_argument("--xds-setup-json", default="/mnt/jfs-ext4-data/jfs_xds_setup.json")
     ap.add_argument("--out", default="/mnt/jfs-ext4-data/bench_results.json")
     ap.add_argument("--sudo-pass-env", default="JFS_BENCH_SUDO_PASS")
     args = ap.parse_args()
 
     # Pin test client to NUMA 1 CPUs 34..47 (leaving 32..33 exclusively to xds_service).
     os.sched_setaffinity(0, set(range(34, 48)))
+
+    env_meta = {"xds_queue_depth": 64, "block_size_mb": 4, "compress": "none"}
+    if args.xds_setup_json and os.path.isfile(args.xds_setup_json):
+        try:
+            env_meta["xds_setup"] = json.loads(Path(args.xds_setup_json).read_text())
+        except Exception:
+            pass
 
     gpu = CudaGPU(args.gpu)
     print(f"Target GPU {args.gpu}: {gpu.name} (PCIe {gpu.bdf})", flush=True)
@@ -1151,16 +1201,7 @@ def main():
         "gpu_name": gpu.name,
         "gpu_bdf": gpu.bdf,
         "service": args.service,
-        "env": {
-            "xds_nvme_bdf": "0000:d3:00.0",
-            "ext4_source_dev": "/dev/nvme4n1",
-            "blob_size_mb": 64,
-            "cluster_size_kb": 4096,
-            "io_unit_bytes": 4096,
-            "block_size_mb": 4,
-            "compress": "none",
-            "xds_queue_depth": 64,
-        },
+        "env": env_meta,
         "checks": [],
         "benchmarks": {},
     }

@@ -45,6 +45,7 @@ type xdsTransport interface {
 	Meta() xdsclient.Metadata
 	DirectEnabled() bool
 	Faulted() error
+	FaultCh() <-chan struct{}
 	HasUncompletedDMA() bool
 	Close() error
 	RegisterDeviceBuffer(devPtr uintptr, size uint64) (uint64, error)
@@ -248,6 +249,17 @@ func newXDSCacheWithTransport(client xdsTransport, config *Config, metrics *cach
 		_ = c.closeResources(false)
 		return nil, err
 	}
+	if fch := client.FaultCh(); fch != nil {
+		go func() {
+			select {
+			case <-fch:
+				c.mu.Lock()
+				c.cond.Broadcast()
+				c.mu.Unlock()
+			case <-c.closeCh:
+			}
+		}()
+	}
 	return c, nil
 }
 
@@ -335,6 +347,9 @@ func (c *xdsCache) acquireCPUBuf(ctx context.Context) (*xdsCPUBuf, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	if err := c.client.Faulted(); err != nil {
+		return nil, err
+	}
 	c.closeMu.RLock()
 	if c.closed.Load() {
 		c.closeMu.RUnlock()
@@ -370,6 +385,12 @@ func (c *xdsCache) acquireCPUBuf(ctx context.Context) (*xdsCPUBuf, error) {
 	case b := <-c.cpuPool:
 		b.refs.Store(1)
 		return b, nil
+	case <-c.client.FaultCh():
+		c.cpuWG.Done()
+		if err := c.client.Faulted(); err != nil {
+			return nil, err
+		}
+		return nil, xdsclient.ErrTimeout
 	case <-c.closeCh:
 		c.cpuWG.Done()
 		return nil, xdsclient.ErrClosed

@@ -128,6 +128,13 @@ test.meta.non-core:
 test.pkg:
 	go test -tags gluster -v -cover -count=1  -failfast -timeout=12m $$(go list ./pkg/... | grep -v /meta) -args -test.gocoverdir="$(shell realpath cover/)"
 
+PYTHON ?= python3
+
+test.xds:
+	go test -tags xds -race -v -count=1 ./pkg/xdsclient/... ./pkg/fs/...
+	go test -tags xds -race -v -count=1 $$(ls pkg/chunk/*.go | grep -v -E '_test\.go|utils_(darwin|windows)\.go') pkg/chunk/xds_cache_test.go
+	$(PYTHON) -m unittest -v sdk/python/juicefs/tests/test_device_buffer.py
+
 test.cmd:
 	sudo JFS_GC_SKIPPEDTIME=1 MINIO_ACCESS_KEY=testUser MINIO_SECRET_KEY=testUserPassword GOMAXPROCS=8 go test -v -count=1 -failfast -cover -timeout=8m ./cmd/... -coverpkg=./pkg/...,./cmd/... -args -test.gocoverdir="$(shell realpath cover/)"
 

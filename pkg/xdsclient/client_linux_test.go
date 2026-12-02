@@ -301,3 +301,178 @@ func TestDispatcherRingQueueAndRetryOrder(t *testing.T) {
 		}
 	}
 }
+
+// TestDispatcherFaultPublishesLeakedDMABeforeNotify reproduces P1-1:
+// With 1024 concurrent in-flight requests timing out simultaneously, EVERY woken caller MUST
+// observe HasUncompletedDMA() == true, Faulted() != nil, and FaultCh() already closed.
+func TestDispatcherFaultPublishesLeakedDMABeforeNotify(t *testing.T) {
+	const total = 1024
+	var submitted atomic.Int64
+	allQueued := make(chan struct{})
+	var once sync.Once
+	pump := func(submitOps []testPumpOp, _ []testPumpResult, waitUs uint32) int {
+		for i := range submitOps {
+			id := uint64(submitted.Add(1))
+			submitOps[i].SubmitRC = 0
+			submitOps[i].RequestID = id
+			if id == total-1 {
+				once.Do(func() { close(allQueued) })
+			}
+		}
+		if waitUs > 0 {
+			time.Sleep(time.Duration(waitUs) * time.Microsecond)
+		}
+		return 0
+	}
+
+	c := newTestDispatcherClient(total, pump)
+	defer c.Close()
+
+	var (
+		wg         sync.WaitGroup
+		violations atomic.Int64
+	)
+	check := func(timeout time.Duration) {
+		defer wg.Done()
+		err := c.ExecOps([]IOOp{{Kind: OpRead, BlobHandle: 1, BufferRef: 1, Size: 4096}}, timeout)
+		if !errors.Is(err, ErrTimeout) {
+			t.Errorf("expected ErrTimeout, got %v", err)
+			return
+		}
+		// Must ALREADY see leakedDMA, Faulted, and closed FaultCh upon wakeup!
+		if !c.HasUncompletedDMA() || c.Faulted() == nil {
+			violations.Add(1)
+			return
+		}
+		select {
+		case <-c.FaultCh():
+		default:
+			violations.Add(1)
+		}
+	}
+
+	// First land 1023 ops into inflight deterministically, then trigger fault via op #1024's 5 ms deadline.
+	for i := 0; i < total-1; i++ {
+		wg.Add(1)
+		go check(5 * time.Second)
+	}
+	<-allQueued
+	wg.Add(1)
+	go check(5 * time.Millisecond)
+
+	wg.Wait()
+	if got := submitted.Load(); got != total {
+		t.Fatalf("expected all %d ops in inflight, got %d", total, got)
+	}
+	if v := violations.Load(); v != 0 {
+		t.Fatalf("P1-1 ordering violation: %d/%d woken callers observed unpublished fault/quarantine state", v, total)
+	}
+}
+
+// TestDispatcherPendingDeadlineIndependentOfInflight reproduces P2-5:
+// With QD=1 occupied by an 80 ms op, a queued pending op with a 5 ms deadline must fail with
+// ErrTimeout promptly (~5 ms) without waiting for the 80 ms op AND without poisoning the session.
+func TestDispatcherPendingDeadlineIndependentOfInflight(t *testing.T) {
+	var (
+		mu          sync.Mutex
+		nextID      uint64
+		inflightID  uint64
+		inflightSz  uint64
+		submittedCh = make(chan struct{}, 1)
+		releaseCh   = make(chan struct{})
+		released    atomic.Bool
+	)
+	pump := func(submitOps []testPumpOp, results []testPumpResult, waitUs uint32) int {
+		mu.Lock()
+		for i := range submitOps {
+			nextID++
+			submitOps[i].SubmitRC = 0
+			submitOps[i].RequestID = nextID
+			inflightID = nextID
+			inflightSz = submitOps[i].Size
+			select {
+			case submittedCh <- struct{}{}:
+			default:
+			}
+		}
+		if released.Load() && inflightID != 0 {
+			results[0] = testPumpResult{
+				RequestID:      inflightID,
+				Status:         0,
+				CompletedBytes: inflightSz,
+			}
+			inflightID = 0
+			mu.Unlock()
+			return 1
+		}
+		mu.Unlock()
+		if waitUs > 0 {
+			select {
+			case <-releaseCh:
+			case <-time.After(time.Duration(waitUs) * time.Microsecond):
+			}
+		}
+		return 0
+	}
+
+	c := newTestDispatcherClient(1, pump)
+	defer c.Close()
+
+	longDone := make(chan error, 1)
+	go func() {
+		longDone <- c.ExecOps([]IOOp{{Kind: OpRead, BlobHandle: 1, BufferRef: 1, Size: 4096}}, 5*time.Second)
+	}()
+	<-submittedCh
+
+	// Complete the long in-flight op after 80 ms.
+	go func() {
+		time.Sleep(80 * time.Millisecond)
+		released.Store(true)
+		close(releaseCh)
+	}()
+
+	// Submit a short-timeout op while QD=1 is completely occupied.
+	start := time.Now()
+	shortErr := c.ExecOps([]IOOp{{Kind: OpRead, BlobHandle: 1, BufferRef: 2, Size: 4096}}, 5*time.Millisecond)
+	elapsed := time.Since(start)
+
+	if !errors.Is(shortErr, ErrTimeout) {
+		t.Fatalf("expected queued short op to return ErrTimeout, got %v", shortErr)
+	}
+	if elapsed >= 45*time.Millisecond {
+		t.Fatalf("queued short op waited for long inflight op: elapsed=%v (want < 45ms)", elapsed)
+	}
+	if c.Faulted() != nil {
+		t.Fatalf("purely queued timeout must NOT poison session, got Faulted=%v", c.Faulted())
+	}
+
+	// Long in-flight op must still finish cleanly with nil!
+	if err := <-longDone; err != nil {
+		t.Fatalf("long inflight op failed after queued sibling timed out: %v", err)
+	}
+}
+
+// TestDispatcherCloseBoundedWhenNativeCloseHangs reproduces P2-6:
+// If native xds_client_close blocks indefinitely on a silent peer socket, Client.Close()
+// must return ErrTimeout within closeTimeout and preserve DMA quarantine.
+func TestDispatcherCloseBoundedWhenNativeCloseHangs(t *testing.T) {
+	c := newTestDispatcherClient(8, func(_ []testPumpOp, _ []testPumpResult, _ uint32) int { return 0 })
+	unblockNative := make(chan struct{})
+	defer close(unblockNative)
+	c.setTestCloseHook(30*time.Millisecond, func() {
+		<-unblockNative
+	})
+
+	start := time.Now()
+	err := c.Close()
+	elapsed := time.Since(start)
+	if !errors.Is(err, ErrTimeout) {
+		t.Fatalf("expected ErrTimeout on hung native close, got %v", err)
+	}
+	if elapsed > 500*time.Millisecond {
+		t.Fatalf("bounded Close took too long: %v", elapsed)
+	}
+	if !c.HasUncompletedDMA() || c.Faulted() == nil {
+		t.Fatalf("expected hung native close to mark faulted and keep quarantine active")
+	}
+}

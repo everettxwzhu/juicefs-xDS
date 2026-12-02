@@ -348,6 +348,45 @@ func TestDeviceReadMultiChunkSparseDirtyFlushAndBatch(t *testing.T) {
 		t.Fatalf("expected EBADF for write-only PreadDeviceBatch, got %s", eno)
 	}
 
+	// 5. P1-4 regression: [reader, dirty_writer] on the same inode in one PreadDeviceBatch
+	// must flush dirty_writer BEFORE caching per-batch slices so dirty_writer reads its own 0xBB write.
+	fInit, eno := jfs.Create(ctx, "/same_inode_dirty.bin", 0666, 022)
+	if eno != 0 {
+		t.Fatalf("create /same_inode_dirty.bin: %s", eno)
+	}
+	if _, eno := fInit.Write(ctx, bytes.Repeat([]byte{0xAA}, 4096)); eno != 0 {
+		t.Fatalf("write 0xAA: %s", eno)
+	}
+	if eno := fInit.Close(ctx); eno != 0 {
+		t.Fatalf("close init: %s", eno)
+	}
+
+	rdSame, eno := jfs.Open(ctx, "/same_inode_dirty.bin", vfs.MODE_MASK_R)
+	if eno != 0 {
+		t.Fatalf("open reader: %s", eno)
+	}
+	defer rdSame.Close(ctx)
+	wrSame, eno := jfs.Open(ctx, "/same_inode_dirty.bin", vfs.MODE_MASK_R|vfs.MODE_MASK_W)
+	if eno != 0 {
+		t.Fatalf("open rw writer: %s", eno)
+	}
+	defer wrSame.Close(ctx)
+	if _, eno := wrSame.Pwrite(ctx, bytes.Repeat([]byte{0xBB}, 4096), 0); eno != 0 {
+		t.Fatalf("dirty overwrite 0xBB: %s", eno)
+	}
+
+	clear(vram[:8192])
+	bCounts, eno := jfs.PreadDeviceBatch(ctx, []DeviceFileReadReq{
+		{File: rdSame, Buf: buf2, DstOff: 0, Len: 4096, FileOff: 0},
+		{File: wrSame, Buf: buf2, DstOff: 4096, Len: 4096, FileOff: 0},
+	})
+	if eno != 0 || bCounts[0] != 4096 || bCounts[1] != 4096 {
+		t.Fatalf("same-inode dirty batch failed: counts=%v eno=%s", bCounts, eno)
+	}
+	if !bytes.Equal(vram[4096:8192], bytes.Repeat([]byte{0xBB}, 4096)) {
+		t.Fatalf("P1-4 stale slice read: writer saw 0x%02x instead of flushed 0xBB", vram[4096])
+	}
+
 	if err := jfs.Close(); err != nil {
 		t.Fatalf("jfs.Close: %v", err)
 	}

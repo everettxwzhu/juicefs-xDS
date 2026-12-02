@@ -99,24 +99,28 @@ func (fs *FileSystem) PreadDeviceBatch(ctx meta.Context, reqs []DeviceFileReadRe
 		return counts, 0
 	}
 
+	// Phase 1: Validate all requests and snapshot/flush every distinct *File BEFORE
+	// building the per-batch chunk slice cache so a later dirty writer's Flush cannot
+	// be shadowed by slices cached by an earlier reader on the same inode.
 	fileSizes := make(map[*File]int64, len(reqs))
-	chunkSlices := make(map[batchChunkKey][]meta.Slice, min(len(reqs), 64))
-	sliceReqs := make([]chunk.DeviceReadReq, 0, len(reqs))
-
-	for i, r := range reqs {
+	for _, r := range reqs {
 		if r.File == nil || r.File.fs != fs || r.Buf == nil || r.FileOff < 0 {
 			return nil, syscall.EINVAL
 		}
-		fileSize, ok := fileSizes[r.File]
-		if !ok {
-			var eno syscall.Errno
-			fileSize, eno = r.File.snapshotForDeviceRead(ctx)
+		if _, ok := fileSizes[r.File]; !ok {
+			fileSize, eno := r.File.snapshotForDeviceRead(ctx)
 			if eno != 0 {
 				return nil, eno
 			}
 			fileSizes[r.File] = fileSize
 		}
-		n, eno := r.File.appendDeviceSliceReqs(ctx, r.Buf, r.DstOff, r.Len, r.FileOff, fileSize, chunkSlices, &sliceReqs)
+	}
+
+	// Phase 2: Resolve chunk slices with per-batch deduplication after all flushes completed.
+	chunkSlices := make(map[batchChunkKey][]meta.Slice, min(len(reqs), 64))
+	sliceReqs := make([]chunk.DeviceReadReq, 0, len(reqs))
+	for i, r := range reqs {
+		n, eno := r.File.appendDeviceSliceReqs(ctx, r.Buf, r.DstOff, r.Len, r.FileOff, fileSizes[r.File], chunkSlices, &sliceReqs)
 		if eno != 0 {
 			return nil, eno
 		}

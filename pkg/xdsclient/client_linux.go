@@ -131,9 +131,12 @@ type inflightEntry struct {
 }
 
 type activeBatch struct {
-	req      *batchReq
-	pending  int
-	firstErr error
+	req           *batchReq
+	pending       int
+	unsent        int
+	inQueued      bool
+	expiredUnsent bool
+	firstErr      error
 }
 
 type queuedOp struct {
@@ -190,6 +193,10 @@ func (r *opRing) pushFront(q queuedOp) {
 	r.cnt++
 }
 
+func (r *opRing) peekFront() queuedOp {
+	return r.buf[r.head]
+}
+
 func (r *opRing) popFront() queuedOp {
 	mask := len(r.buf) - 1
 	q := r.buf[r.head]
@@ -200,9 +207,11 @@ func (r *opRing) popFront() queuedOp {
 }
 
 const (
-	defaultQueueDepth = 64
-	maxPumpBatch      = 64
-	defaultTimeout    = 30 * time.Second
+	defaultQueueDepth   = 64
+	maxPumpBatch        = 64
+	defaultTimeout      = 30 * time.Second
+	defaultCloseTimeout = 6 * time.Second
+	faultedCloseTimeout = 1 * time.Second
 )
 
 type pumpFunc func(
@@ -217,24 +226,29 @@ type pumpFunc func(
 // that pipelines concurrent callers up to QueueDepth and pumps submissions/completions
 // in batches via a single CGO call.
 type Client struct {
-	raw       *C.xds_client_t
-	meta      Metadata
-	maxQD     int
-	pumpFn    pumpFunc
-	closeMu   sync.RWMutex
-	closeOnce sync.Once
-	closed    atomic.Bool
-	leakedDMA atomic.Int32
+	raw          *C.xds_client_t
+	meta         Metadata
+	maxQD        int
+	pumpFn       pumpFunc
+	closeFn      func(raw *C.xds_client_t)
+	closeTimeout time.Duration
+	closeMu      sync.RWMutex
+	closeOnce    sync.Once
+	closeErr     error
+	closed       atomic.Bool
+	leakedDMA    atomic.Int32
 
 	// Atomic submission gate: guarantees Close never orphans queued requests.
-	inMu     sync.Mutex
-	stopping bool
-	faultErr error
-	inReqs   []*batchReq
-	inCtrls  []*ctrlReq
-	notifyCh chan struct{}
-	doneCh   chan struct{}
-	wakeFlag C.uint32_t
+	inMu      sync.Mutex
+	stopping  bool
+	faultErr  error
+	faultCh   chan struct{}
+	faultOnce sync.Once
+	inReqs    []*batchReq
+	inCtrls   []*ctrlReq
+	notifyCh  chan struct{}
+	doneCh    chan struct{}
+	wakeFlag  C.uint32_t
 }
 
 // Connect opens a session to a running xds_service.
@@ -291,10 +305,12 @@ func Connect(cfg Config) (*Client, error) {
 			WorkerID:          uint32(cmeta.worker_id),
 			ServiceGeneration: uint64(cmeta.service_generation),
 		},
+		faultCh:  make(chan struct{}),
 		notifyCh: make(chan struct{}, 1),
 		doneCh:   make(chan struct{}),
 	}
 	c.pumpFn = c.cgoPump
+	c.closeFn = func(r *C.xds_client_t) { C.xds_client_close(r) }
 	go c.runLoop()
 	return c, nil
 }
@@ -318,6 +334,12 @@ func (c *Client) Faulted() error {
 	return err
 }
 
+// FaultCh returns a channel that is closed once the session enters a fatal fault state.
+// Guaranteed to be closed before any timed-out/failed caller is notified.
+func (c *Client) FaultCh() <-chan struct{} {
+	return c.faultCh
+}
+
 // HasUncompletedDMA reports whether submitted DMA requests timed out without confirmation.
 // While true, callers must quarantine referenced buffers instead of reusing or freeing them.
 func (c *Client) HasUncompletedDMA() bool {
@@ -325,7 +347,8 @@ func (c *Client) HasUncompletedDMA() bool {
 }
 
 // Close atomically closes submission intake, drains or fails all accepted requests cleanly,
-// stops the dispatcher loop, and disconnects from xds_service. Safe to call concurrently.
+// stops the dispatcher loop, and disconnects from xds_service with a bounded wait so a silent
+// peer on the control socket cannot hang callers indefinitely. Safe to call concurrently.
 func (c *Client) Close() error {
 	c.closeOnce.Do(func() {
 		c.inMu.Lock()
@@ -339,11 +362,34 @@ func (c *Client) Close() error {
 		raw := c.raw
 		c.raw = nil
 		c.closeMu.Unlock()
-		if raw != nil {
-			C.xds_client_close(raw)
+		if raw != nil || c.closeFn != nil {
+			fn := c.closeFn
+			if fn == nil {
+				fn = func(r *C.xds_client_t) { C.xds_client_close(r) }
+			}
+			done := make(chan struct{})
+			go func() {
+				fn(raw)
+				close(done)
+			}()
+			timeout := c.closeTimeout
+			if timeout <= 0 {
+				if c.Faulted() != nil {
+					timeout = faultedCloseTimeout
+				} else {
+					timeout = defaultCloseTimeout
+				}
+			}
+			select {
+			case <-done:
+			case <-time.After(timeout):
+				c.leakedDMA.Add(1)
+				c.setFault(ErrTimeout)
+				c.closeErr = fmt.Errorf("xds close: %w", ErrTimeout)
+			}
 		}
 	})
-	return nil
+	return c.closeErr
 }
 
 // RegisterDeviceBuffer pins caller-owned device memory (accelerator VRAM) through xDS.
@@ -537,6 +583,11 @@ func (c *Client) setFault(err error) {
 		c.faultErr = err
 	}
 	c.inMu.Unlock()
+	c.faultOnce.Do(func() {
+		if c.faultCh != nil {
+			close(c.faultCh)
+		}
+	})
 }
 
 // runLoop exclusively owns the data-plane SHM ring of c.raw on a pinned OS thread.
@@ -546,16 +597,17 @@ func (c *Client) runLoop() {
 	defer close(c.doneCh)
 
 	var (
-		pending      opRing
-		pendingCtrls []*ctrlReq
-		inflight     = make(map[uint64]inflightEntry, c.maxQD*2)
-		leaked       = make(map[uint64]struct{})
-		submitBuf    [maxPumpBatch]C.jfs_xds_io_op_t
-		submitMeta   [maxPumpBatch]queuedOp
-		resultBuf    [maxPumpBatch]C.struct_xds_client_result
-		sliceBuf     []C.struct_xds_buffer_slice
-		faultErr     error
-		stopping     bool
+		pending       opRing
+		queuedBatches []*activeBatch
+		pendingCtrls  []*ctrlReq
+		inflight      = make(map[uint64]inflightEntry, c.maxQD*2)
+		leaked        = make(map[uint64]struct{})
+		submitBuf     [maxPumpBatch]C.jfs_xds_io_op_t
+		submitMeta    [maxPumpBatch]queuedOp
+		resultBuf     [maxPumpBatch]C.struct_xds_client_result
+		sliceBuf      []C.struct_xds_buffer_slice
+		faultErr      error
+		stopping      bool
 	)
 
 	finishBatch := func(b *activeBatch) {
@@ -565,6 +617,10 @@ func (c *Client) runLoop() {
 	failAllPending := func(err error) {
 		for pending.len() > 0 {
 			q := pending.popFront()
+			if q.batch.expiredUnsent {
+				continue
+			}
+			q.batch.unsent--
 			if q.batch.firstErr == nil {
 				q.batch.firstErr = err
 			}
@@ -573,29 +629,41 @@ func (c *Client) runLoop() {
 				finishBatch(q.batch)
 			}
 		}
+		for _, b := range queuedBatches {
+			b.inQueued = false
+		}
+		queuedBatches = queuedBatches[:0]
 		for _, ctrl := range pendingCtrls {
 			ctrl.done <- err
 		}
 		pendingCtrls = pendingCtrls[:0]
 	}
 
+	// enterFault enforces strict happens-before ordering:
+	// 1) register all in-flight ops in leaked and publish c.leakedDMA + Faulted/FaultCh FIRST,
+	// 2) only THEN wake any blocked caller via req.done so no woken caller can observe
+	//    HasUncompletedDMA() == false and prematurely reuse/unpin active buffers.
 	enterFault := func(err error) {
-		if faultErr == nil {
-			faultErr = err
-			c.setFault(err)
-		}
+		var toNotify []*activeBatch
 		for id, entry := range inflight {
 			delete(inflight, id)
 			leaked[id] = struct{}{}
 			if entry.batch.firstErr == nil {
-				entry.batch.firstErr = faultErr
+				entry.batch.firstErr = err
 			}
 			entry.batch.pending--
 			if entry.batch.pending == 0 {
-				finishBatch(entry.batch)
+				toNotify = append(toNotify, entry.batch)
 			}
 		}
 		c.leakedDMA.Store(int32(len(leaked)))
+		if faultErr == nil {
+			faultErr = err
+			c.setFault(err)
+		}
+		for _, b := range toNotify {
+			finishBatch(b)
+		}
 		failAllPending(faultErr)
 	}
 
@@ -622,7 +690,13 @@ func (c *Client) runLoop() {
 				req.done <- ErrClosed
 				continue
 			}
-			b := &activeBatch{req: req, pending: len(req.ops)}
+			b := &activeBatch{
+				req:      req,
+				pending:  len(req.ops),
+				unsent:   len(req.ops),
+				inQueued: true,
+			}
+			queuedBatches = append(queuedBatches, b)
 			for i := range req.ops {
 				pending.pushBack(queuedOp{batch: b, op: req.ops[i]})
 			}
@@ -651,19 +725,53 @@ func (c *Client) runLoop() {
 			continue
 		}
 
-		// Enforce deadlines on active in-flight operations.
+		// Enforce deadlines on BOTH active in-flight ops and purely queued pending batches
+		// (so short-timeout queued requests never wait behind long in-flight requests when QD is full).
 		var minDeadline time.Time
-		if faultErr == nil && len(inflight) > 0 {
+		if faultErr == nil && (len(inflight) > 0 || len(queuedBatches) > 0) {
 			now := time.Now()
+			var inflightMin time.Time
 			for _, entry := range inflight {
 				dl := entry.batch.req.deadline
-				if minDeadline.IsZero() || dl.Before(minDeadline) {
-					minDeadline = dl
+				if inflightMin.IsZero() || dl.Before(inflightMin) {
+					inflightMin = dl
 				}
 			}
-			if !now.Before(minDeadline) {
+			if !inflightMin.IsZero() && !now.Before(inflightMin) {
 				enterFault(ErrTimeout)
+			} else {
+				minDeadline = inflightMin
+				dst := 0
+				for _, b := range queuedBatches {
+					if b.unsent == 0 {
+						b.inQueued = false
+						continue
+					}
+					if !now.Before(b.req.deadline) {
+						b.expiredUnsent = true
+						if b.firstErr == nil {
+							b.firstErr = ErrTimeout
+						}
+						b.pending -= b.unsent
+						b.unsent = 0
+						b.inQueued = false
+						if b.pending == 0 {
+							finishBatch(b)
+						}
+						continue
+					}
+					if minDeadline.IsZero() || b.req.deadline.Before(minDeadline) {
+						minDeadline = b.req.deadline
+					}
+					queuedBatches[dst] = b
+					dst++
+				}
+				queuedBatches = queuedBatches[:dst]
 			}
+		}
+
+		for pending.len() > 0 && pending.peekFront().batch.expiredUnsent {
+			pending.popFront()
 		}
 
 		// Idle / exit check under c.inMu so no concurrent arrival can be missed or orphaned.
@@ -694,6 +802,10 @@ func (c *Client) runLoop() {
 			now := time.Now()
 			for pending.len() > 0 && nSub < avail {
 				q := pending.popFront()
+				if q.batch.expiredUnsent {
+					continue
+				}
+				q.batch.unsent--
 				if q.batch.firstErr == nil && !now.Before(q.batch.req.deadline) {
 					// Expired before hitting SHM: fail only this batch without poisoning session.
 					q.batch.firstErr = ErrTimeout
@@ -734,7 +846,7 @@ func (c *Client) runLoop() {
 			}
 		}
 
-		// Bound C poll spin duration by nearest in-flight deadline so timeouts fire promptly.
+		// Bound C poll spin duration by nearest in-flight or queued deadline so timeouts fire promptly.
 		var waitUs uint32
 		if nSub == 0 {
 			if len(inflight) > 0 {
@@ -757,7 +869,13 @@ func (c *Client) runLoop() {
 
 		nDone, retry := c.pumpOnce(submitBuf[:nSub], submitMeta[:nSub], sliceBuf, &resultBuf, inflight, leaked, finishBatch, waitUs)
 		for i := len(retry) - 1; i >= 0; i-- {
-			pending.pushFront(retry[i])
+			q := retry[i]
+			q.batch.unsent++
+			if !q.batch.inQueued {
+				q.batch.inQueued = true
+				queuedBatches = append(queuedBatches, q.batch)
+			}
+			pending.pushFront(q)
 		}
 		if nDone < 0 {
 			enterFault(xdsErr("poll_burst", nDone))
@@ -893,6 +1011,7 @@ type testPumpResult struct {
 func newTestDispatcherClient(qd int, fn func(ops []testPumpOp, results []testPumpResult, waitUs uint32) int) *Client {
 	c := &Client{
 		maxQD:    qd,
+		faultCh:  make(chan struct{}),
 		notifyCh: make(chan struct{}, 1),
 		doneCh:   make(chan struct{}),
 	}
@@ -926,4 +1045,9 @@ func newTestDispatcherClient(qd int, fn func(ops []testPumpOp, results []testPum
 
 func (c *Client) execControlForTest(fn func() error) error {
 	return c.execControl(func(_ *C.xds_client_t) error { return fn() })
+}
+
+func (c *Client) setTestCloseHook(timeout time.Duration, fn func()) {
+	c.closeTimeout = timeout
+	c.closeFn = func(_ *C.xds_client_t) { fn() }
 }
