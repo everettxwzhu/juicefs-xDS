@@ -1,0 +1,357 @@
+/*
+ * JuiceFS, Copyright 2026 Juicedata, Inc.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package fs
+
+import (
+	"bytes"
+	"context"
+	"io"
+	"math/rand"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/juicedata/juicefs/pkg/chunk"
+	"github.com/juicedata/juicefs/pkg/meta"
+	"github.com/juicedata/juicefs/pkg/object"
+	"github.com/juicedata/juicefs/pkg/vfs"
+)
+
+// fakeDeviceChunkStore wraps a real ChunkStore and implements chunk.DeviceStore in memory
+// so pkg/fs device APIs (chunk/slice resolution, holes, dirty flush, batching) are tested end-to-end.
+type fakeDeviceChunkStore struct {
+	chunk.ChunkStore
+	mu          sync.Mutex
+	nextDevAddr uintptr
+	nextRef     uint64
+	allocs      map[uintptr][]byte
+	registered  map[uint64][]byte
+	batchCalls  atomic.Int64
+	closed      atomic.Bool
+}
+
+func newFakeDeviceChunkStore(base chunk.ChunkStore) *fakeDeviceChunkStore {
+	return &fakeDeviceChunkStore{
+		ChunkStore:  base,
+		nextDevAddr: 0x7e0000000000,
+		nextRef:     1,
+		allocs:      make(map[uintptr][]byte),
+		registered:  make(map[uint64][]byte),
+	}
+}
+
+func (s *fakeDeviceChunkStore) allocVRAM(size int) ([]byte, uintptr) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	b := make([]byte, size)
+	addr := s.nextDevAddr
+	s.nextDevAddr += uintptr(size) + 4096
+	s.allocs[addr] = b
+	return b, addr
+}
+
+func (s *fakeDeviceChunkStore) RegisterDeviceBuffer(devPtr uintptr, size uint64) (*chunk.DeviceBuffer, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	b, ok := s.allocs[devPtr]
+	if !ok || uint64(len(b)) < size {
+		return nil, syscall.EINVAL
+	}
+	ref := s.nextRef
+	s.nextRef++
+	s.registered[ref] = b[:size]
+	return &chunk.DeviceBuffer{Ref: ref, Ptr: devPtr, Size: size}, nil
+}
+
+func (s *fakeDeviceChunkStore) UnregisterDeviceBuffer(buf *chunk.DeviceBuffer) error {
+	if buf == nil || buf.Ref == 0 {
+		return syscall.EINVAL
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.registered[buf.Ref]; !ok {
+		return syscall.ENOENT
+	}
+	delete(s.registered, buf.Ref)
+	buf.Ref = 0
+	return nil
+}
+
+func (s *fakeDeviceChunkStore) ReadDeviceBatch(ctx context.Context, reqs []chunk.DeviceReadReq) error {
+	s.batchCalls.Add(1)
+	for _, r := range reqs {
+		if r.Len <= 0 {
+			continue
+		}
+		if r.Dst == nil || r.Dst.Ref == 0 {
+			return syscall.EINVAL
+		}
+		s.mu.Lock()
+		dst, ok := s.registered[r.Dst.Ref]
+		s.mu.Unlock()
+		if !ok || r.DstOff+uint64(r.Len) > uint64(len(dst)) {
+			return syscall.EINVAL
+		}
+		target := dst[r.DstOff : r.DstOff+uint64(r.Len)]
+		if r.SliceID == 0 {
+			clear(target)
+			continue
+		}
+		reader := s.ChunkStore.NewReader(r.SliceID, r.SliceLen)
+		p := chunk.NewOffPage(r.Len)
+		got := 0
+		for got < r.Len {
+			sub := p.Slice(got, r.Len-got)
+			n, err := reader.ReadAt(ctx, sub, r.SliceOff+got)
+			sub.Release()
+			if n == 0 && err != nil {
+				p.Release()
+				return err
+			}
+			got += n
+		}
+		copy(target, p.Data[:r.Len])
+		p.Release()
+	}
+	return nil
+}
+
+func (s *fakeDeviceChunkStore) Close() error {
+	s.closed.Store(true)
+	return nil
+}
+
+func createTestDeviceFS(t *testing.T) (*FileSystem, *fakeDeviceChunkStore) {
+	t.Helper()
+	m := meta.NewClient("memkv://", nil)
+	format := &meta.Format{
+		Name:      "devtest",
+		BlockSize: 64, // 64 KiB blocks for fast multi-block tests
+		Capacity:  1 << 30,
+	}
+	if err := m.Init(format, true); err != nil {
+		t.Fatalf("meta init: %v", err)
+	}
+	conf := vfs.Config{
+		Meta: meta.DefaultConf(),
+		Chunk: &chunk.Config{
+			BlockSize:   format.BlockSize << 10,
+			MaxUpload:   4,
+			MaxDownload: 16,
+			BufferSize:  64 << 20,
+		},
+		DirEntryTimeout: time.Millisecond * 100,
+		EntryTimeout:    time.Millisecond * 100,
+		AttrTimeout:     time.Millisecond * 100,
+	}
+	conf.Chunk.SelfCheck("fs-dev-test")
+	objStore, err := object.CreateStorage("mem", "", "", "", "")
+	if err != nil {
+		t.Fatalf("object storage: %v", err)
+	}
+	base := chunk.NewCachedStore(objStore, *conf.Chunk, nil)
+	devStore := newFakeDeviceChunkStore(base)
+	jfs, err := NewFileSystem(&conf, m, devStore, nil)
+	if err != nil {
+		t.Fatalf("NewFileSystem: %v", err)
+	}
+	return jfs, devStore
+}
+
+func TestDeviceReadMultiChunkSparseDirtyFlushAndBatch(t *testing.T) {
+	jfs, devStore := createTestDeviceFS(t)
+	ctx := meta.NewContext(1, 0, []uint32{0})
+
+	// 1. Multi-chunk file (> 64 MiB ChunkSize) with sparse hole in the middle and unaligned tail.
+	f1, eno := jfs.Create(ctx, "/multi.bin", 0666, 022)
+	if eno != 0 {
+		t.Fatalf("create /multi.bin: %s", eno)
+	}
+	partA := make([]byte, 128<<10)
+	partB := make([]byte, (96<<10)+123)
+	rng := rand.New(rand.NewSource(11))
+	rng.Read(partA)
+	rng.Read(partB)
+
+	if _, eno := f1.Pwrite(ctx, partA, 0); eno != 0 {
+		t.Fatalf("pwrite partA: %s", eno)
+	}
+	// Write across chunk boundary (ChunkSize - 32 KiB) leaving a large sparse hole in chunk 0.
+	crossOff := int64(meta.ChunkSize - (32 << 10))
+	if _, eno := f1.Pwrite(ctx, partB, crossOff); eno != 0 {
+		t.Fatalf("pwrite partB: %s", eno)
+	}
+
+	// Verify dirty-write flush on PreadDevice BEFORE closing f1!
+	vram, ptr := devStore.allocVRAM(256 << 10)
+	buf, eno := jfs.RegisterDeviceBuffer(ptr, uint64(len(vram)))
+	if eno != 0 {
+		t.Fatalf("RegisterDeviceBuffer: %s", eno)
+	}
+
+	// Read window spanning [crossOff - 16 KiB, crossOff + len(partB) + 4096) -> clamps at EOF!
+	readStart := crossOff - (16 << 10)
+	wantLen := int64((16 << 10) + len(partB))
+	n, err := f1.PreadDevice(ctx, buf, 0, uint64(wantLen+4096), readStart)
+	if err != nil || n != wantLen {
+		t.Fatalf("PreadDevice dirty/cross-chunk: n=%d want=%d err=%v", n, wantLen, err)
+	}
+	if !bytes.Equal(vram[:16<<10], make([]byte, 16<<10)) {
+		t.Fatal("sparse hole prefix before crossOff not zero-filled")
+	}
+	if !bytes.Equal(vram[16<<10:wantLen], partB) {
+		t.Fatal("cross-chunk partB data mismatch")
+	}
+
+	// EOF past end of file returns io.EOF.
+	if n, err := f1.PreadDevice(ctx, buf, 0, 4096, crossOff+int64(len(partB))); err != io.EOF || n != 0 {
+		t.Fatalf("expected io.EOF at end of file, got n=%d err=%v", n, err)
+	}
+
+	// Sequential ReadDevice advances file offset.
+	if _, err := f1.Seek(ctx, 0, io.SeekStart); err != nil {
+		t.Fatalf("Seek: %v", err)
+	}
+	clear(vram)
+	if n, err := f1.ReadDevice(ctx, buf, 0, 64<<10); err != nil || n != 64<<10 {
+		t.Fatalf("ReadDevice 1: n=%d err=%v", n, err)
+	}
+	if n, err := f1.ReadDevice(ctx, buf, 64<<10, 64<<10); err != nil || n != 64<<10 {
+		t.Fatalf("ReadDevice 2: n=%d err=%v", n, err)
+	}
+	if !bytes.Equal(vram[:128<<10], partA) {
+		t.Fatal("sequential ReadDevice data mismatch")
+	}
+	if eno := f1.Close(ctx); eno != 0 {
+		t.Fatalf("close f1: %s", eno)
+	}
+
+	// 2. Second file + cross-file PreadDeviceBatch in a single store batch call.
+	f2, eno := jfs.Create(ctx, "/second.bin", 0666, 022)
+	if eno != 0 {
+		t.Fatalf("create /second.bin: %s", eno)
+	}
+	data2 := make([]byte, 80<<10)
+	rng.Read(data2)
+	if _, eno := f2.Write(ctx, data2); eno != 0 {
+		t.Fatalf("write f2: %s", eno)
+	}
+	if eno := f2.Close(ctx); eno != 0 {
+		t.Fatalf("close f2: %s", eno)
+	}
+
+	r1, eno := jfs.Open(ctx, "/multi.bin", vfs.MODE_MASK_R)
+	if eno != 0 {
+		t.Fatalf("open f1: %s", eno)
+	}
+	defer r1.Close(ctx)
+	r2, eno := jfs.Open(ctx, "/second.bin", vfs.MODE_MASK_R)
+	if eno != 0 {
+		t.Fatalf("open f2: %s", eno)
+	}
+	defer r2.Close(ctx)
+
+	clear(vram)
+	before := devStore.batchCalls.Load()
+	counts, eno := jfs.PreadDeviceBatch(ctx, []DeviceFileReadReq{
+		{File: r1, Buf: buf, DstOff: 0, Len: 32 << 10, FileOff: 4096},
+		{File: r2, Buf: buf, DstOff: 32 << 10, Len: uint64(len(data2)), FileOff: 0},
+		{File: r1, Buf: buf, DstOff: 128 << 10, Len: 8192, FileOff: crossOff},
+	})
+	if eno != 0 {
+		t.Fatalf("PreadDeviceBatch: %s", eno)
+	}
+	if devStore.batchCalls.Load() != before+1 {
+		t.Fatalf("expected 1 combined ReadDeviceBatch call, got %d", devStore.batchCalls.Load()-before)
+	}
+	if counts[0] != 32<<10 || counts[1] != int64(len(data2)) || counts[2] != 8192 {
+		t.Fatalf("unexpected batch counts: %v", counts)
+	}
+	if !bytes.Equal(vram[:32<<10], partA[4096:4096+(32<<10)]) ||
+		!bytes.Equal(vram[32<<10:(32<<10)+len(data2)], data2) ||
+		!bytes.Equal(vram[128<<10:(128<<10)+8192], partB[:8192]) {
+		t.Fatal("PreadDeviceBatch data mismatch")
+	}
+
+	// 3. Concurrent PreadDevice on a single shared *File handle.
+	const threads = 8
+	var wg sync.WaitGroup
+	errCh := make(chan error, threads)
+	for g := 0; g < threads; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			tvram, tptr := devStore.allocVRAM(16 << 10)
+			tbuf, eno := jfs.RegisterDeviceBuffer(tptr, uint64(len(tvram)))
+			if eno != 0 {
+				errCh <- eno
+				return
+			}
+			defer jfs.UnregisterDeviceBuffer(tbuf)
+			off := int64(id * (16 << 10))
+			n, err := r1.PreadDevice(ctx, tbuf, 0, 16<<10, off)
+			if err != nil || n != 16<<10 {
+				errCh <- err
+				return
+			}
+			if !bytes.Equal(tvram, partA[off:off+(16<<10)]) {
+				errCh <- syscall.EIO
+			}
+		}(g)
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatalf("concurrent PreadDevice failed: %v", err)
+	}
+
+	if eno := jfs.UnregisterDeviceBuffer(buf); eno != 0 {
+		t.Fatalf("UnregisterDeviceBuffer: %s", eno)
+	}
+
+	// 4. Write-only file handle must be rejected with EBADF on single & batch device reads.
+	wo, eno := jfs.Open(ctx, "/second.bin", vfs.MODE_MASK_W)
+	if eno != 0 {
+		t.Fatalf("open write-only: %s", eno)
+	}
+	defer wo.Close(ctx)
+	buf2, eno := jfs.RegisterDeviceBuffer(ptr, uint64(len(vram)))
+	if eno != 0 {
+		t.Fatalf("RegisterDeviceBuffer 2: %s", eno)
+	}
+	defer jfs.UnregisterDeviceBuffer(buf2)
+	if _, err := wo.PreadDevice(ctx, buf2, 0, 4096, 0); err != syscall.EBADF {
+		t.Fatalf("expected EBADF for write-only PreadDevice, got %v", err)
+	}
+	if _, err := wo.ReadDevice(ctx, buf2, 0, 4096); err != syscall.EBADF {
+		t.Fatalf("expected EBADF for write-only ReadDevice, got %v", err)
+	}
+	if _, eno := jfs.PreadDeviceBatch(ctx, []DeviceFileReadReq{
+		{File: wo, Buf: buf2, DstOff: 0, Len: 4096, FileOff: 0},
+	}); eno != syscall.EBADF {
+		t.Fatalf("expected EBADF for write-only PreadDeviceBatch, got %s", eno)
+	}
+
+	if err := jfs.Close(); err != nil {
+		t.Fatalf("jfs.Close: %v", err)
+	}
+	if !devStore.closed.Load() {
+		t.Fatal("expected FileSystem.Close to close DeviceStore")
+	}
+}

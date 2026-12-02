@@ -554,6 +554,10 @@ type Config struct {
 	BufferSize             uint64
 	Readahead              int
 	Prefetch               int
+	XDSService             string
+	XDSRank                uint32
+	XDSWorldSize           uint32
+	XDSQueueDepth          int
 }
 
 func (c *Config) SelfCheck(uuid string) {
@@ -583,7 +587,18 @@ func (c *Config) SelfCheck(uuid string) {
 		logger.Warnf("buffer-size is too small, setting it to 32 MiB")
 		c.BufferSize = 32 << 20
 	}
-	if c.CacheDir != "memory" {
+	if c.XDSService != "" {
+		if c.XDSWorldSize == 0 {
+			c.XDSWorldSize = 1
+		}
+		if c.XDSQueueDepth <= 0 {
+			c.XDSQueueDepth = 64
+		}
+		if c.Writeback {
+			logger.Warnf("writeback is not supported in xDS cache mode")
+			c.Writeback = false
+		}
+	} else if c.CacheDir != "memory" {
 		ds := utils.SplitDir(c.CacheDir)
 		for i := range ds {
 			ds[i] = filepath.Join(ds[i], uuid)
@@ -657,7 +672,7 @@ func (c *Config) parseHours() (start, end int, err error) {
 }
 
 func (c *Config) CacheEnabled() bool {
-	return c.CacheSize > 0
+	return c.CacheSize > 0 || c.XDSService != ""
 }
 
 type cachedStore struct {
@@ -830,11 +845,21 @@ func (store *cachedStore) load(ctx context.Context, key string, page *Page, cach
 	return nil
 }
 
-// NewCachedStore create a cached store.
+// NewCachedStore creates a cached store and terminates the process on fatal initialization errors.
 func NewCachedStore(storage object.ObjectStorage, config Config, reg prometheus.Registerer) ChunkStore {
+	store, err := NewCachedStoreE(storage, config, reg)
+	if err != nil {
+		logger.Fatalf("init cached store: %s", err)
+	}
+	return store
+}
+
+// NewCachedStoreE creates a cached store and returns initialization errors (e.g. xDS connection failure)
+// without terminating the host process.
+func NewCachedStoreE(storage object.ObjectStorage, config Config, reg prometheus.Registerer) (ChunkStore, error) {
 	compressor := compress.NewCompressor(config.Compress)
 	if compressor == nil {
-		logger.Fatalf("unknown compress algorithm: %s", config.Compress)
+		return nil, fmt.Errorf("unknown compress algorithm: %s", config.Compress)
 	}
 	if config.MaxRetries == 0 {
 		config.MaxRetries = 10
@@ -870,17 +895,25 @@ func NewCachedStore(storage object.ObjectStorage, config Config, reg prometheus.
 			logger.Infof("background upload at %d:00 ~ %d:00", store.startHour, store.endHour)
 		}
 	}
-	store.bcache = newCacheManager(&config, reg, func(key, fpath string, force bool) bool {
-		if !store.conf.Writeback {
-			return false
+	if config.XDSService != "" {
+		var err error
+		store.bcache, err = newXDSCache(&config, newCacheManagerMetrics(reg))
+		if err != nil {
+			return nil, err
 		}
-		if fi, err := os.Stat(fpath); err == nil {
-			return store.addDelayedStaging(key, fpath, fi.ModTime(), force)
-		} else {
-			logger.Warnf("Stat staging block %s: %s", fpath, err)
-			return false
-		}
-	})
+	} else {
+		store.bcache = newCacheManager(&config, reg, func(key, fpath string, force bool) bool {
+			if !store.conf.Writeback {
+				return false
+			}
+			if fi, err := os.Stat(fpath); err == nil {
+				return store.addDelayedStaging(key, fpath, fi.ModTime(), force)
+			} else {
+				logger.Warnf("Stat staging block %s: %s", fpath, err)
+				return false
+			}
+		})
+	}
 
 	if mgr, ok := store.bcache.(*cacheManager); ok {
 		fallbackConfig := config
@@ -938,7 +971,7 @@ func NewCachedStore(storage object.ObjectStorage, config Config, reg prometheus.
 		}()
 	}
 	store.regMetrics(reg)
-	return store
+	return store, nil
 }
 
 func (store *cachedStore) initMetrics() {

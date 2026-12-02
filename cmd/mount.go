@@ -408,6 +408,10 @@ func getChunkConf(c *cli.Context, format *meta.Format) *chunk.Config {
 		CacheExpire:       utils.Duration(c.String("cache-expire")),
 		OSCache:           os.Getenv("JFS_DROP_OSCACHE") == "",
 		AutoCreate:        true,
+		XDSService:        c.String("xds-service"),
+		XDSRank:           uint32(max(0, c.Int("xds-rank"))),
+		XDSWorldSize:      uint32(max(0, c.Int("xds-world-size"))),
+		XDSQueueDepth:     c.Int("xds-queue-depth"),
 	}
 	if c.IsSet("max-readahead") {
 		chunkConf.Readahead = int(utils.ParseBytes(c, "max-readahead", 'M'))
@@ -675,7 +679,10 @@ func mount(c *cli.Context) error {
 	// Wrap the default registry, all prometheus.MustRegister() calls should be afterwards
 	registerer, registry := wrapRegister(c, mp, format.Name)
 
-	store := chunk.NewCachedStore(blob, *chunkConf, registerer)
+	store, err := chunk.NewCachedStoreE(blob, *chunkConf, registerer)
+	if err != nil {
+		return fmt.Errorf("init chunk store: %w", err)
+	}
 	registerMetaMsg(metaCli, store, chunkConf)
 
 	err = metaCli.NewSession(true)
@@ -695,6 +702,9 @@ func mount(c *cli.Context) error {
 	mountMain(v, c)
 	if err := v.FlushAll(""); err != nil {
 		logger.Errorf("flush all delayed data: %s", err)
+	}
+	if ds, ok := store.(chunk.DeviceStore); ok {
+		_ = ds.Close()
 	}
 	err = metaCli.CloseSession()
 	object.Shutdown(blob)

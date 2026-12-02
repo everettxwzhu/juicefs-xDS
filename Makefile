@@ -8,6 +8,12 @@ PKG := github.com/juicedata/juicefs/pkg/version
 GCFLAGS =
 LDFLAGS =
 BUILD ?= release
+XDS ?= $(if $(wildcard xDS/include/xds/client.h),1,0)
+ifeq ($(XDS),1)
+	XDS_TAGS := -tags xds
+else
+	XDS_TAGS :=
+endif
 ifneq ($(strip $(REVISION)),) # Use git clone
 	LDFLAGS += -X $(PKG).revision=$(REVISION) \
 		   -X $(PKG).revisionDate=$(REVISIONDATE)
@@ -29,7 +35,11 @@ endif
 
 juicefs: Makefile cmd/*.go pkg/*/*.go go.*
 	go version
-	go build -gcflags="$(GCFLAGS)" -ldflags="$(LDFLAGS)" -o juicefs .
+	go build $(XDS_TAGS) -gcflags="$(GCFLAGS)" -ldflags="$(LDFLAGS)" -o juicefs .
+
+juicefs.xds: Makefile cmd/*.go pkg/*/*.go go.*
+	go version
+	go build -tags xds -gcflags="$(GCFLAGS)" -ldflags="$(LDFLAGS)" -o juicefs.xds .
 
 juicefs.cover: Makefile cmd/*.go pkg/*/*.go go.*
 	go version

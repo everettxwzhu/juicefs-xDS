@@ -67,6 +67,131 @@ class FileInfo(Structure):
         ('length', c_uint64),
     ]
 
+class DeviceReadReq(Structure):
+    _fields_ = [
+        ('fd', c_int32),
+        ('file_offset', c_int64),
+        ('buf_handle', c_uint64),
+        ('buf_offset', c_uint64),
+        ('length', c_uint64),
+        ('bytes_read', c_int64),
+    ]
+
+def _extract_device_memory(obj, size=None):
+    """Extract (dev_ptr, byte_size) via duck-typing without importing any vendor accelerator SDK."""
+    if isinstance(obj, int):
+        if size is None or int(size) <= 0:
+            raise ValueError('size must be a positive integer when passing a raw device address')
+        return obj, int(size)
+
+    data_ptr = getattr(obj, 'data_ptr', None)
+    if callable(data_ptr):
+        dev = getattr(obj, 'device', None)
+        if dev is not None:
+            dev_type = getattr(dev, 'type', None)
+            if (isinstance(dev_type, str) and dev_type.lower() == 'cpu') or (
+                isinstance(dev, str) and dev.lower().split(':')[0] == 'cpu'
+            ):
+                raise ValueError('device tensor must reside in accelerator memory, not cpu')
+        is_contig = getattr(obj, 'is_contiguous', None)
+        if callable(is_contig) and not is_contig():
+            raise ValueError('device tensor must be contiguous')
+        ptr = int(data_ptr())
+        cap = None
+        numel = getattr(obj, 'numel', None)
+        elem_size = getattr(obj, 'element_size', None)
+        if callable(numel) and callable(elem_size):
+            cap = int(numel()) * int(elem_size())
+        elif hasattr(obj, 'nbytes'):
+            cap = int(obj.nbytes)
+        if size is None:
+            if cap is None:
+                raise ValueError('cannot infer byte size from object; pass size explicitly')
+            size = cap
+        else:
+            size = int(size)
+            if cap is not None and size > cap:
+                raise ValueError(f'requested size {size} exceeds device object capacity {cap}')
+        if size <= 0:
+            raise ValueError('device buffer size must be positive')
+        return ptr, size
+
+    iface = getattr(obj, '__cuda_array_interface__', None)
+    if isinstance(iface, dict):
+        data_desc = iface['data']
+        ptr = int(data_desc[0])
+        if len(data_desc) >= 2 and bool(data_desc[1]):
+            raise ValueError('device array is read-only and cannot be used as a DMA destination')
+        shape = iface['shape']
+        typestr = iface['typestr']
+        itemsize = int(typestr[2:])
+        strides = iface.get('strides')
+        if strides is not None:
+            expected = []
+            acc = itemsize
+            for dim in reversed(shape):
+                expected.append(acc)
+                acc *= dim
+            if tuple(strides) != tuple(reversed(expected)):
+                raise ValueError('device array must be C-contiguous')
+        cap = itemsize
+        for dim in shape:
+            cap *= dim
+        if size is None:
+            size = cap
+        else:
+            size = int(size)
+            if size > cap:
+                raise ValueError(f'requested size {size} exceeds device array capacity {cap}')
+        if size <= 0:
+            raise ValueError('device buffer size must be positive')
+        return ptr, size
+
+    raise TypeError(f'unsupported device memory object: {type(obj).__name__}')
+
+
+class DeviceBuffer(object):
+    """A registered accelerator device memory region backed by xDS P2P DMA.
+
+    When registered from a tensor/array object, DeviceBuffer retains a strong reference
+    to that owner until unregister succeeds so the backing memory cannot be garbage-collected
+    or recycled by an allocator while registered.
+
+    Synchronization contract: callers must ensure no conflicting accelerator kernels access
+    the target byte range while a device read is in flight (synchronize prior device writes
+    before submitting reads, and consume the buffer only after the blocking read returns).
+    """
+    def __init__(self, client, handle, ptr, size, owner=None):
+        self._client = client
+        self._owner = owner
+        self.handle = int(handle)
+        self.ptr = int(ptr)
+        self.size = int(size)
+        self.closed = False
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        self.close()
+
+    def close(self):
+        """Unregister this device buffer from xDS. Propagates OSError on failure so caller can retry."""
+        if self.closed:
+            return
+        if self._client is not None and getattr(self._client, 'h', 0):
+            self._client.lib.jfs_unregister_device_buffer(
+                c_int64(_tid()), c_int64(self._client.h), c_uint64(self.handle)
+            )
+        self.closed = True
+        self._owner = None
+
+    def __del__(self):
+        try:
+            self.close()
+        except Exception:
+            pass
+
 def _tid():
     return threading.current_thread().ident
 
@@ -91,7 +216,7 @@ class JuiceFSLib(object):
 
     def __getattr__(self, n):
         fn = getattr(self.lib, n)
-        if n == "jfs_init" or n == "jfs_lseek":
+        if n in ("jfs_init", "jfs_lseek", "jfs_register_device_buffer", "jfs_pread_device", "jfs_read_device"):
             fn.restype = c_int64
             fn.errcheck = check_error
         elif n.startswith("jfs"):
@@ -103,14 +228,14 @@ class Client(object):
     """A JuiceFS client."""
     def __init__(self, name, meta, *, bucket="", storage_class="", read_only=False, no_session=False, no_bgjob=True,
                  open_cache="0", backup_meta="3600", backup_skip_trash=False, heartbeat="12", session_timeout="0",
-                 cache_dir="memory", cache_size="100M", free_space_ratio="0.1", cache_partial_only=False,
+                 cache_dir="memory", cache_size=None, free_space_ratio="0.1", cache_partial_only=False,
                  verify_cache_checksum="extend", cache_eviction="2-random", cache_scan_interval="3600", cache_expire="0",
                  writeback=False, buffer_size="300M", prefetch=1, max_readahead="0", upload_limit="0",
                  download_limit="0", max_uploads=20, max_deletes=10, skip_dir_nlink=20, skip_dir_mtime="100ms",
                  io_retries=10, get_timeout="5", put_timeout="60", fast_resolve=False, attr_cache="1s",
                  entry_cache="0s", dir_entry_cache="1s", debug=False, no_usage_report=False, access_log="",
-                 push_gateway="", push_interval="10", push_auth="", push_labels="", push_graphite="", push_remote_write="", 
-                 push_remote_write_auth=""):
+                 push_gateway="", push_interval="10", push_auth="", push_labels="", push_graphite="", push_remote_write="",
+                 push_remote_write_auth="", xds_service="", xds_rank=0, xds_world_size=1, xds_queue_depth=64):
         self.lib = JuiceFSLib()
         kwargs = {}
         kwargs["meta"] = meta
@@ -124,6 +249,9 @@ class Client(object):
         kwargs["backupSkipTrash"] = backup_skip_trash
         kwargs["heartbeat"] = heartbeat
         kwargs["sessionTimeout"] = session_timeout
+        if cache_size is None:
+            # Default to full xDS service capacity when xDS is enabled; keep legacy 100M otherwise.
+            cache_size = "0" if xds_service else "100M"
         kwargs["cacheDir"] = cache_dir
         kwargs["cacheSize"] = cache_size
         kwargs["freeSpace"] = free_space_ratio
@@ -160,6 +288,10 @@ class Client(object):
         kwargs["pushGraphite"] = push_graphite
         kwargs["pushRemoteWrite"] = push_remote_write
         kwargs["pushRemoteWriteAuth"] = push_remote_write_auth
+        kwargs["xdsService"] = xds_service
+        kwargs["xdsRank"] = int(xds_rank)
+        kwargs["xdsWorldSize"] = int(xds_world_size)
+        kwargs["xdsQueueDepth"] = int(xds_queue_depth)
         kwargs["caller"] = 1
 
         self.umask = os.umask(0)
@@ -252,7 +384,7 @@ class Client(object):
                 if 'r' in mode:
                     raise FileNotFoundError(e)
                 fd = self.lib.jfs_create(c_int64(_tid()), c_int64(self.h), _bin(path), c_uint16(0o666), c_uint16(self.umask))
-        return File(self.lib, fd, path, mode, flag, size, buffering, encoding, errors)
+        return File(self.lib, fd, path, mode, flag, size, buffering, encoding, errors, client=self)
 
     def truncate(self, path, size):
         """Truncate a file to a specified size."""
@@ -471,11 +603,74 @@ class Client(object):
         self.lib.free(buf)
         return res
 
+    def register_device_buffer(self, dev_mem, size=None):
+        """Register caller-owned accelerator memory (raw address or tensor-like object) with xDS.
+
+        When dev_mem is a tensor/array object, the returned DeviceBuffer retains a reference to it
+        until unregister succeeds. Callers must ensure no conflicting device kernels access the
+        registered region while device reads are executing.
+        """
+        ptr, nbytes = _extract_device_memory(dev_mem, size)
+        handle = self.lib.jfs_register_device_buffer(c_int64(_tid()), c_int64(self.h), c_uint64(ptr), c_uint64(nbytes))
+        owner = None if isinstance(dev_mem, int) else dev_mem
+        return DeviceBuffer(self, handle, ptr, nbytes, owner=owner)
+
+    def pread_device_batch(self, reqs):
+        """Execute a batch of (file_obj, file_offset, dev_buf, buf_offset, length) device reads.
+
+        Callers must ensure no conflicting accelerator kernels access the destination ranges
+        before submission and consume the destination only after this call returns.
+        """
+        req_list = list(reqs)
+        if not req_list:
+            return []
+        arr = (DeviceReadReq * len(req_list))()
+        for i, item in enumerate(req_list):
+            fobj, file_off, dev_buf, buf_off, length = item
+            if isinstance(fobj, File):
+                raw_f = fobj._file
+                raw_f._check_closed()
+                if not raw_f.readable():
+                    raise io.UnsupportedOperation('not readable')
+                if raw_f._client is not None and raw_f._client is not self:
+                    raise ValueError('file belongs to a different Client')
+                if raw_f.writable():
+                    fobj.io.flush()
+                fd = raw_f.fd
+            elif isinstance(fobj, _File):
+                fobj._check_closed()
+                if not fobj.readable():
+                    raise io.UnsupportedOperation('not readable')
+                if fobj._client is not None and fobj._client is not self:
+                    raise ValueError('file belongs to a different Client')
+                fd = fobj.fd
+            else:
+                fd = int(fobj)
+            if isinstance(dev_buf, DeviceBuffer):
+                if dev_buf.closed:
+                    raise ValueError('device buffer is closed')
+                if dev_buf._client is not self:
+                    raise ValueError('device buffer belongs to a different Client')
+                handle = dev_buf.handle
+            else:
+                handle = int(dev_buf)
+            if int(file_off) < 0 or int(buf_off) < 0 or int(length) < 0:
+                raise ValueError('length, buf_offset, and file_offset must be non-negative')
+            arr[i].fd = fd
+            arr[i].file_offset = int(file_off)
+            arr[i].buf_handle = handle
+            arr[i].buf_offset = int(buf_off)
+            arr[i].length = int(length)
+            arr[i].bytes_read = 0
+        self.lib.jfs_pread_device_batch(c_int64(_tid()), c_int64(self.h), arr, c_int32(len(req_list)))
+        return [arr[i].bytes_read for i in range(len(req_list))]
+
 
 class _File(object):
     """A JuiceFS file."""
-    def __init__(self, lib, fd, path, mode, flag, length):
+    def __init__(self, lib, fd, path, mode, flag, length, client=None):
         self.lib = lib
+        self._client = client
         self.fd = fd
         self.name = path
         self.flag = flag
@@ -647,10 +842,51 @@ class _File(object):
         self.write(b''.join(lines))
         self.flush()
 
+    def pread_device(self, dev_buf, length=None, file_offset=0, buf_offset=0):
+        """Read directly from file_offset into a registered DeviceBuffer via xDS P2P DMA.
+
+        Callers must ensure no conflicting device kernels access the target range while reading.
+        """
+        self._check_closed()
+        if not self.readable():
+            raise io.UnsupportedOperation('not readable')
+        if isinstance(dev_buf, DeviceBuffer):
+            if dev_buf.closed:
+                raise ValueError('device buffer is closed')
+            if self._client is not None and dev_buf._client is not self._client:
+                raise ValueError('device buffer belongs to a different Client')
+            handle = dev_buf.handle
+            if length is None:
+                length = dev_buf.size - int(buf_offset)
+        else:
+            handle = int(dev_buf)
+            if length is None:
+                raise ValueError('length is required when passing a raw buffer handle')
+        if length < 0 or buf_offset < 0 or file_offset < 0:
+            raise ValueError('length, buf_offset, and file_offset must be non-negative')
+        return self.lib.jfs_pread_device(
+            c_int64(_tid()), c_int32(self.fd), c_uint64(handle),
+            c_uint64(buf_offset), c_uint64(length), c_int64(file_offset)
+        )
+
+    def read_device(self, dev_buf, length=None, buf_offset=0):
+        """Read directly from the current file offset into a registered DeviceBuffer."""
+        n = self.pread_device(dev_buf, length=length, file_offset=self.off, buf_offset=buf_offset)
+        self.off += n
+        return n
+
+    def read_to_tensor(self, tensor, file_offset=0, length=None, buf_offset=0):
+        """Register a tensor-like device memory object, read into it via xDS, and unregister."""
+        if self._client is None:
+            raise RuntimeError('file is not associated with a Client')
+        with self._client.register_device_buffer(tensor) as dev_buf:
+            return self.pread_device(dev_buf, length=length, file_offset=file_offset, buf_offset=buf_offset)
+
 class File(object):
     """A JuiceFS file."""
-    def __init__(self, lib, fd, path, mode, flag, length, buffering, encoding=None, errors=None):
-        self._file = _File(lib, fd, path, mode, flag, length)
+    def __init__(self, lib, fd, path, mode, flag, length, buffering, encoding=None, errors=None, client=None):
+        self._client = client
+        self._file = _File(lib, fd, path, mode, flag, length, client=client)
 
         if buffering < 0:
             buffering = 128<<10
@@ -709,6 +945,30 @@ class File(object):
         """Close the file. A closed file cannot be used for further I/O operations."""
         self.io.close()
         self._file.close()
+
+    def pread_device(self, dev_buf, length=None, file_offset=0, buf_offset=0):
+        """Read directly from file_offset into a registered DeviceBuffer via xDS P2P DMA."""
+        if self._file.writable() and self.raw_io is not self._file:
+            self.io.flush()
+        return self._file.pread_device(dev_buf, length=length, file_offset=file_offset, buf_offset=buf_offset)
+
+    def read_device(self, dev_buf, length=None, buf_offset=0):
+        """Read directly from the current file offset into a registered DeviceBuffer."""
+        if self.raw_io is self._file:
+            return self._file.read_device(dev_buf, length=length, buf_offset=buf_offset)
+        if self._file.writable():
+            self.io.flush()
+        pos = self.io.tell()
+        n = self._file.pread_device(dev_buf, length=length, file_offset=pos, buf_offset=buf_offset)
+        self.io.seek(pos + n)
+        return n
+
+    def read_to_tensor(self, tensor, file_offset=0, length=None, buf_offset=0):
+        """Register a tensor-like device memory object, read into it via xDS, and unregister."""
+        if self._client is None:
+            raise RuntimeError('file is not associated with a Client')
+        with self._client.register_device_buffer(tensor) as dev_buf:
+            return self.pread_device(dev_buf, length=length, file_offset=file_offset, buf_offset=buf_offset)
 
 
 def test():

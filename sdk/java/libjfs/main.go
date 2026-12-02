@@ -40,6 +40,15 @@ typedef struct {
 	uint32_t nlink;
 	uint64_t length;
 } fileInfo;
+
+typedef struct {
+	int32_t  fd;
+	int64_t  file_offset;
+	uint64_t buf_handle;
+	uint64_t buf_offset;
+	uint64_t length;
+	int64_t  bytes_read;
+} jfs_device_read_req_t;
 */
 import "C"
 import (
@@ -59,6 +68,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unsafe"
@@ -103,6 +113,7 @@ var (
 
 	kerbOnce           = sync.Once{}
 	superuserChangedCb = make(map[string]struct{})
+	globalDevBufID     atomic.Uint64
 
 	MaxDeletes = meta.RmrDefaultThreads
 	caller     = CALLER_JAVA
@@ -122,7 +133,9 @@ const (
 	ENOENT    = -0x02
 	EINTR     = -0x04
 	EIO       = -0x05
+	EBADF     = -0x09
 	EACCES    = -0x0d
+	EBUSY     = -0x10
 	EEXIST    = -0x11
 	ENOTDIR   = -0x14
 	EISDIR    = -0x15
@@ -133,6 +146,7 @@ const (
 	ENOTEMPTY = -0x27
 	ENODATA   = -0x3d
 	ENOTSUP   = -0x5f
+	ETIMEDOUT = -0x6e
 	ELOOP     = -0x28
 )
 
@@ -157,8 +171,12 @@ func errno(err error) int32 {
 		return EINTR
 	case syscall.EIO:
 		return EIO
+	case syscall.EBADF:
+		return EBADF
 	case syscall.EACCES:
 		return EACCES
+	case syscall.EBUSY:
+		return EBUSY
 	case syscall.EEXIST:
 		return EEXIST
 	case syscall.ENOTDIR:
@@ -179,6 +197,8 @@ func errno(err error) int32 {
 		return ENODATA
 	case syscall.ENOTSUP:
 		return ENOTSUP
+	case syscall.ETIMEDOUT:
+		return ETIMEDOUT
 	case syscall.ELOOP:
 		return ELOOP
 	default:
@@ -192,6 +212,11 @@ type fsKey struct {
 	conf javaConf
 }
 
+type devBufEntry struct {
+	buf           *chunk.DeviceBuffer
+	unregistering bool
+}
+
 type wrapper struct {
 	*fs.FileSystem
 	volname    string
@@ -201,6 +226,9 @@ type wrapper struct {
 	superuser  string
 	supergroup string
 	conf       javaConf
+
+	devMu   sync.Mutex
+	devBufs map[uint64]*devBufEntry
 }
 
 type logWriter struct {
@@ -400,6 +428,11 @@ type javaConf struct {
 	RealUser   string `json:"realUser,omitempty"`
 
 	SuperFS bool `json:"superFs,omitempty"`
+
+	XDSService    string `json:"xdsService,omitempty"`
+	XDSRank       uint32 `json:"xdsRank,omitempty"`
+	XDSWorldSize  uint32 `json:"xdsWorldSize,omitempty"`
+	XDSQueueDepth int    `json:"xdsQueueDepth,omitempty"`
 }
 
 func cleanConf(conf javaConf) javaConf {
@@ -437,7 +470,16 @@ func getOrCreate(name, user, groups, superuser, supergroup string, conf javaConf
 	if conf.RootGroup == "" {
 		conf.RootGroup = supergroup
 	}
-	w := &wrapper{jfs, name, nil, m, user, superuser, supergroup, conf}
+	w := &wrapper{
+		FileSystem: jfs,
+		volname:    name,
+		m:          m,
+		user:       user,
+		superuser:  superuser,
+		supergroup: supergroup,
+		conf:       conf,
+		devBufs:    make(map[uint64]*devBufEntry),
+	}
 	if formats[name] != nil && formats[name].KerbConf != "" {
 		if _, ok := superuserChangedCb[name]; !ok {
 			jfs.Meta().OnReload(func(format *meta.Format) error {
@@ -730,6 +772,10 @@ func jfs_init(credentialPtr uintptr, count int32, cname, cjsonConf, cuser, group
 			PutTimeout:        utils.Duration(jConf.PutTimeout),
 			BufferSize:        utils.ParseBytesStr("memory-size", jConf.MemorySize, 'M'),
 			Readahead:         int(utils.ParseBytesStr("max-readahead", jConf.Readahead, 'M')),
+			XDSService:        jConf.XDSService,
+			XDSRank:           jConf.XDSRank,
+			XDSWorldSize:      jConf.XDSWorldSize,
+			XDSQueueDepth:     jConf.XDSQueueDepth,
 		}
 		if chunkConf.UploadLimit == 0 {
 			chunkConf.UploadLimit = format.UploadLimit * 1e6 / 8
@@ -738,7 +784,19 @@ func jfs_init(credentialPtr uintptr, count int32, cname, cjsonConf, cuser, group
 			chunkConf.DownloadLimit = format.DownloadLimit * 1e6 / 8
 		}
 		chunkConf.SelfCheck(format.UUID)
-		store := chunk.NewCachedStore(blob, chunkConf, registerer)
+		store, err := chunk.NewCachedStoreE(blob, chunkConf, registerer)
+		if err != nil {
+			logger.Errorf("init chunk store: %s", err)
+			return nil
+		}
+		closeStoreOnErr := true
+		defer func() {
+			if closeStoreOnErr {
+				if ds, ok := store.(chunk.DeviceStore); ok {
+					_ = ds.Close()
+				}
+			}
+		}()
 		m.OnMsg(meta.DeleteSlice, func(args ...interface{}) error {
 			id := args[0].(uint64)
 			length := args[1].(uint32)
@@ -823,6 +881,7 @@ func jfs_init(credentialPtr uintptr, count int32, cname, cjsonConf, cuser, group
 				return nil
 			}
 		}
+		closeStoreOnErr = false
 		return jfs
 	})
 }
@@ -970,6 +1029,20 @@ func jfs_term(pid int64, h int64, terminate C.int) int32 {
 	}
 	filesLock.Unlock()
 	m.Wait()
+
+	// Unregister any remaining device buffers registered through this handle.
+	w.devMu.Lock()
+	leftoverBufs := make([]*chunk.DeviceBuffer, 0, len(w.devBufs))
+	for k, e := range w.devBufs {
+		if e != nil && e.buf != nil {
+			leftoverBufs = append(leftoverBufs, e.buf)
+		}
+		delete(w.devBufs, k)
+	}
+	w.devMu.Unlock()
+	for _, b := range leftoverBufs {
+		_ = w.UnregisterDeviceBuffer(b)
+	}
 
 	fslock.Lock()
 	defer fslock.Unlock()
@@ -1947,6 +2020,162 @@ func jfs_pread(pid int64, fd int32, cbuf uintptr, count int32, offset int64) int
 		return errno(err)
 	}
 	return int32(n)
+}
+
+func (w *wrapper) getDevBuf(handle uint64) *chunk.DeviceBuffer {
+	w.devMu.Lock()
+	entry := w.devBufs[handle]
+	var buf *chunk.DeviceBuffer
+	if entry != nil && !entry.unregistering {
+		buf = entry.buf
+	}
+	w.devMu.Unlock()
+	return buf
+}
+
+//export jfs_register_device_buffer
+func jfs_register_device_buffer(pid int64, h int64, devPtr uint64, size uint64) int64 {
+	w := F(h)
+	if w == nil {
+		return int64(EINVAL)
+	}
+	buf, eno := w.RegisterDeviceBuffer(uintptr(devPtr), size)
+	if eno != 0 {
+		logger.Errorf("register device buffer (ptr=0x%x, size=%d): %s", devPtr, size, eno)
+		return int64(errno(eno))
+	}
+	// Monotonic process-global handle ID prevents accidental cross-client handle aliasing.
+	id := globalDevBufID.Add(1)
+	w.devMu.Lock()
+	w.devBufs[id] = &devBufEntry{buf: buf}
+	w.devMu.Unlock()
+	return int64(id)
+}
+
+//export jfs_unregister_device_buffer
+func jfs_unregister_device_buffer(pid int64, h int64, bufHandle uint64) int32 {
+	w := F(h)
+	if w == nil {
+		return EINVAL
+	}
+	w.devMu.Lock()
+	entry, ok := w.devBufs[bufHandle]
+	if !ok {
+		w.devMu.Unlock()
+		return ENOENT
+	}
+	if entry.unregistering {
+		w.devMu.Unlock()
+		return EBUSY
+	}
+	entry.unregistering = true
+	buf := entry.buf
+	w.devMu.Unlock()
+
+	eno := w.UnregisterDeviceBuffer(buf)
+	w.devMu.Lock()
+	if eno == 0 {
+		delete(w.devBufs, bufHandle)
+	} else {
+		entry.unregistering = false
+	}
+	w.devMu.Unlock()
+	return errno(eno)
+}
+
+//export jfs_pread_device
+func jfs_pread_device(pid int64, fd int32, bufHandle uint64, bufOffset uint64, length uint64, fileOffset int64) int64 {
+	filesLock.Lock()
+	f, ok := openFiles[fd]
+	filesLock.Unlock()
+	if !ok {
+		return int64(EINVAL)
+	}
+	buf := f.w.getDevBuf(bufHandle)
+	if buf == nil {
+		return int64(EINVAL)
+	}
+	n, err := f.PreadDevice(f.w.withPid(pid), buf, bufOffset, length, fileOffset)
+	if err != nil && err != io.EOF {
+		logger.Errorf("pread device %s: %s", f.Name(), err)
+		return int64(errno(err))
+	}
+	return n
+}
+
+//export jfs_read_device
+func jfs_read_device(pid int64, fd int32, bufHandle uint64, bufOffset uint64, length uint64) int64 {
+	filesLock.Lock()
+	f, ok := openFiles[fd]
+	filesLock.Unlock()
+	if !ok {
+		return int64(EINVAL)
+	}
+	buf := f.w.getDevBuf(bufHandle)
+	if buf == nil {
+		return int64(EINVAL)
+	}
+	n, err := f.ReadDevice(f.w.withPid(pid), buf, bufOffset, length)
+	if err != nil && err != io.EOF {
+		logger.Errorf("read device %s: %s", f.Name(), err)
+		return int64(errno(err))
+	}
+	return n
+}
+
+//export jfs_pread_device_batch
+func jfs_pread_device_batch(pid int64, h int64, creqs *C.jfs_device_read_req_t, count int32) int32 {
+	if count == 0 {
+		return 0
+	}
+	if count < 0 || creqs == nil {
+		return EINVAL
+	}
+	w := F(h)
+	if w == nil {
+		return EINVAL
+	}
+	raw := unsafe.Slice(creqs, count)
+	goReqs := make([]fs.DeviceFileReadReq, count)
+
+	filesLock.Lock()
+	for i := range raw {
+		fw, ok := openFiles[int32(raw[i].fd)]
+		if !ok || fw.w.FileSystem != w.FileSystem {
+			filesLock.Unlock()
+			return EINVAL
+		}
+		goReqs[i].File = fw.File
+	}
+	filesLock.Unlock()
+
+	w.devMu.Lock()
+	for i := range raw {
+		entry, ok := w.devBufs[uint64(raw[i].buf_handle)]
+		if !ok || entry == nil || entry.unregistering {
+			w.devMu.Unlock()
+			return EINVAL
+		}
+		goReqs[i].Buf = entry.buf
+		goReqs[i].DstOff = uint64(raw[i].buf_offset)
+		goReqs[i].Len = uint64(raw[i].length)
+		goReqs[i].FileOff = int64(raw[i].file_offset)
+	}
+	w.devMu.Unlock()
+
+	counts, eno := w.PreadDeviceBatch(w.withPid(pid), goReqs)
+	if eno != 0 {
+		errCode := errno(eno)
+		for i := range raw {
+			raw[i].bytes_read = C.int64_t(errCode)
+		}
+		logger.Errorf("pread device batch (%d reqs): %s", count, eno)
+		return errCode
+	}
+	for i, n := range counts {
+		raw[i].bytes_read = C.int64_t(n)
+	}
+	return 0
 }
 
 //export jfs_write

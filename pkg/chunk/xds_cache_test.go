@@ -1,0 +1,962 @@
+/*
+ * JuiceFS, Copyright 2026 Juicedata, Inc.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package chunk
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"io"
+	"math/rand"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"testing"
+	"time"
+	"unsafe"
+
+	"github.com/juicedata/juicefs/pkg/object"
+	"github.com/juicedata/juicefs/pkg/xdsclient"
+)
+
+// fakeXDSTransport simulates xds_service invariants in memory (alignment, blob leases,
+// buffer ownership bounds, OpRead/OpWrite/OpReadV/OpWriteV) for fast deterministic tests.
+type fakeXDSTransport struct {
+	mu           sync.Mutex
+	meta         xdsclient.Metadata
+	direct       bool
+	nextHandle   uintptr
+	nextBufRef   uint64
+	nextDevAddr  uintptr
+	fakeMem      map[uintptr][]byte
+	blobs        map[uintptr][]byte
+	buffers      map[uint64][]byte
+	execCalls    atomic.Int64
+	readvCalls   atomic.Int64
+	freeCPUCalls atomic.Int64
+	ioDelay      time.Duration
+	faultErr     error
+	leakedDMA    atomic.Bool
+	failNextExec bool
+}
+
+func newFakeXDSTransport(blobSize, ioUnit uint64, blobCount int) *fakeXDSTransport {
+	return &fakeXDSTransport{
+		meta: xdsclient.Metadata{
+			Capabilities:  xdsclient.CapGPUDirect | xdsclient.CapCPUBufferAlloc | xdsclient.CapWorkerPoll,
+			BlobSizeBytes: blobSize,
+			IOUnitSize:    ioUnit,
+			CapacityBytes: blobSize * uint64(blobCount),
+		},
+		direct:      true,
+		nextHandle:  0x1000,
+		nextBufRef:  1,
+		nextDevAddr: 0x7f0000000000,
+		fakeMem:     make(map[uintptr][]byte),
+		blobs:       make(map[uintptr][]byte),
+		buffers:     make(map[uint64][]byte),
+	}
+}
+
+func (f *fakeXDSTransport) allocVRAM(size int) ([]byte, uintptr) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	b := make([]byte, size)
+	addr := f.nextDevAddr
+	f.nextDevAddr += uintptr(size) + 4096
+	f.fakeMem[addr] = b
+	return b, addr
+}
+
+func (f *fakeXDSTransport) Meta() xdsclient.Metadata { return f.meta }
+func (f *fakeXDSTransport) DirectEnabled() bool      { return f.direct }
+func (f *fakeXDSTransport) Faulted() error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.faultErr
+}
+func (f *fakeXDSTransport) HasUncompletedDMA() bool { return f.leakedDMA.Load() }
+func (f *fakeXDSTransport) Close() error            { return nil }
+
+func (f *fakeXDSTransport) RegisterDeviceBuffer(devPtr uintptr, size uint64) (uint64, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	b, ok := f.fakeMem[devPtr]
+	if !ok || uint64(len(b)) < size {
+		return 0, syscall.EINVAL
+	}
+	ref := f.nextBufRef
+	f.nextBufRef++
+	f.buffers[ref] = b[:size]
+	return ref, nil
+}
+
+func (f *fakeXDSTransport) UnregisterDeviceBuffer(bufRef uint64) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if _, ok := f.buffers[bufRef]; !ok {
+		return syscall.ENOENT
+	}
+	delete(f.buffers, bufRef)
+	return nil
+}
+
+func (f *fakeXDSTransport) AllocCPUBuffer(size uint64) (*xdsclient.CPUBuffer, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	ref := f.nextBufRef
+	f.nextBufRef++
+	data := make([]byte, size)
+	f.buffers[ref] = data
+	return &xdsclient.CPUBuffer{
+		Ref:  ref,
+		Addr: unsafe.Pointer(&data[0]),
+		Data: data,
+	}, nil
+}
+
+func (f *fakeXDSTransport) FreeCPUBuffer(buf *xdsclient.CPUBuffer) error {
+	if buf == nil {
+		return nil
+	}
+	f.freeCPUCalls.Add(1)
+	return f.UnregisterDeviceBuffer(buf.Ref)
+}
+
+func (f *fakeXDSTransport) GetBlob(timeout time.Duration) (uintptr, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	maxBlobs := int(f.meta.CapacityBytes / f.meta.BlobSizeBytes)
+	if len(f.blobs) >= maxBlobs {
+		return 0, syscall.ETIMEDOUT
+	}
+	h := f.nextHandle
+	f.nextHandle += 0x100
+	f.blobs[h] = make([]byte, f.meta.BlobSizeBytes)
+	return h, nil
+}
+
+func (f *fakeXDSTransport) ReleaseBlob(handle uintptr) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	delete(f.blobs, handle)
+	return nil
+}
+
+func (f *fakeXDSTransport) ExecOps(ops []xdsclient.IOOp, timeout time.Duration) error {
+	f.execCalls.Add(1)
+	if f.ioDelay > 0 {
+		time.Sleep(f.ioDelay)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.failNextExec {
+		f.failNextExec = false
+		f.faultErr = xdsclient.ErrTimeout
+		f.leakedDMA.Store(true)
+		return xdsclient.ErrTimeout
+	}
+	if f.faultErr != nil {
+		return f.faultErr
+	}
+	u := f.meta.IOUnitSize
+	for _, op := range ops {
+		blob, ok := f.blobs[op.BlobHandle]
+		if !ok {
+			return syscall.EPERM
+		}
+		if op.BlobOffset%u != 0 {
+			return syscall.EINVAL
+		}
+		switch op.Kind {
+		case xdsclient.OpRead, xdsclient.OpWrite:
+			if op.Size == 0 || op.Size%u != 0 || op.BufferOffset%u != 0 {
+				return syscall.EINVAL
+			}
+			buf, ok := f.buffers[op.BufferRef]
+			if !ok {
+				return syscall.EPERM
+			}
+			if op.BlobOffset+op.Size > uint64(len(blob)) || op.BufferOffset+op.Size > uint64(len(buf)) {
+				return syscall.EINVAL
+			}
+			if op.Kind == xdsclient.OpRead {
+				copy(buf[op.BufferOffset:op.BufferOffset+op.Size], blob[op.BlobOffset:op.BlobOffset+op.Size])
+			} else {
+				copy(blob[op.BlobOffset:op.BlobOffset+op.Size], buf[op.BufferOffset:op.BufferOffset+op.Size])
+			}
+		case xdsclient.OpReadV:
+			f.readvCalls.Add(1)
+			srcOff := op.BlobOffset
+			for _, s := range op.Slices {
+				if s.Length == 0 || s.Length%u != 0 || s.Offset%u != 0 {
+					return syscall.EINVAL
+				}
+				buf, ok := f.buffers[s.BufferRef]
+				if !ok {
+					return syscall.EPERM
+				}
+				if srcOff+s.Length > uint64(len(blob)) || s.Offset+s.Length > uint64(len(buf)) {
+					return syscall.EINVAL
+				}
+				copy(buf[s.Offset:s.Offset+s.Length], blob[srcOff:srcOff+s.Length])
+				srcOff += s.Length
+			}
+		default:
+			return syscall.EINVAL
+		}
+	}
+	return nil
+}
+
+func newTestXDSCachedStore(t *testing.T, compressAlgo string, blockSize int, blobSize uint64, blobCount int) (*cachedStore, *fakeXDSTransport) {
+	t.Helper()
+	storage, err := object.CreateStorage("mem", "", "", "", "")
+	if err != nil {
+		t.Fatalf("CreateStorage: %v", err)
+	}
+	conf := Config{
+		BlockSize:      blockSize,
+		Compress:       compressAlgo,
+		CacheSize:      blobSize * uint64(blobCount),
+		CacheFullBlock: true,
+		CacheEviction:  EvictionLRU,
+		MaxUpload:      4,
+		MaxDownload:    8,
+		GetTimeout:     5 * time.Second,
+		PutTimeout:     5 * time.Second,
+		BufferSize:     32 << 20,
+	}
+	conf.SelfCheck("test-xds-uuid")
+	s := NewCachedStore(storage, conf, nil).(*cachedStore)
+	tr := newFakeXDSTransport(blobSize, 4096, blobCount)
+	xc, err := newXDSCacheWithTransport(tr, &conf, newCacheManagerMetrics(nil))
+	if err != nil {
+		t.Fatalf("newXDSCacheWithTransport: %v", err)
+	}
+	s.bcache = xc
+	return s, tr
+}
+
+func writeTestSlice(t *testing.T, s *cachedStore, id uint64, data []byte) {
+	t.Helper()
+	w := s.NewWriter(id, 0)
+	n, err := w.WriteAt(data, 0)
+	if err != nil || n != len(data) {
+		t.Fatalf("WriteAt: n=%d err=%v", n, err)
+	}
+	if err := w.Finish(len(data)); err != nil {
+		t.Fatalf("Finish: %v", err)
+	}
+}
+
+func TestXDSDeviceReadAlignedColdAndWarm(t *testing.T) {
+	for _, algo := range []string{"none", "lz4"} {
+		t.Run(algo, func(t *testing.T) {
+			const blockSize = 64 << 10 // 64 KiB
+			store, tr := newTestXDSCachedStore(t, algo, blockSize, 256<<10, 4)
+			defer store.Close()
+
+			payload := make([]byte, 3*blockSize) // spans 3 blocks
+			rand.New(rand.NewSource(42)).Read(payload)
+			writeTestSlice(t, store, 100, payload)
+
+			vram, devPtr := tr.allocVRAM(len(payload))
+			devBuf, err := store.RegisterDeviceBuffer(devPtr, uint64(len(vram)))
+			if err != nil {
+				t.Fatalf("RegisterDeviceBuffer: %v", err)
+			}
+			defer store.UnregisterDeviceBuffer(devBuf)
+
+			// Cold miss: populates xDS NVMe slots and P2P DMAs into vram.
+			req := []DeviceReadReq{{
+				SliceID:  100,
+				SliceLen: len(payload),
+				SliceOff: 0,
+				Len:      len(payload),
+				Dst:      devBuf,
+				DstOff:   0,
+			}}
+			if err := store.ReadDeviceBatch(context.Background(), req); err != nil {
+				t.Fatalf("cold ReadDeviceBatch: %v", err)
+			}
+			if !bytes.Equal(vram, payload) {
+				t.Fatalf("cold read data mismatch")
+			}
+
+			// Warm hit: zero ObjectStorage fetch, single batched ExecOps call.
+			clear(vram)
+			beforeCalls := tr.execCalls.Load()
+			if err := store.ReadDeviceBatch(context.Background(), req); err != nil {
+				t.Fatalf("warm ReadDeviceBatch: %v", err)
+			}
+			if !bytes.Equal(vram, payload) {
+				t.Fatalf("warm read data mismatch")
+			}
+			if got := tr.execCalls.Load() - beforeCalls; got != 1 {
+				t.Fatalf("expected 1 batched ExecOps call on warm hit, got %d", got)
+			}
+		})
+	}
+}
+
+func TestXDSDeviceReadUnalignedHolesAndSentinels(t *testing.T) {
+	const blockSize = 64 << 10
+	store, tr := newTestXDSCachedStore(t, "none", blockSize, 256<<10, 4)
+	defer store.Close()
+
+	// Non-4KiB-multiple slice length (70000 bytes).
+	payload := make([]byte, 70000)
+	rand.New(rand.NewSource(99)).Read(payload)
+	writeTestSlice(t, store, 200, payload)
+
+	const vramSize = 128 << 10
+	vram, devPtr := tr.allocVRAM(vramSize)
+	for i := range vram {
+		vram[i] = 0xA5
+	}
+	devBuf, err := store.RegisterDeviceBuffer(devPtr, vramSize)
+	if err != nil {
+		t.Fatalf("RegisterDeviceBuffer: %v", err)
+	}
+	defer store.UnregisterDeviceBuffer(devBuf)
+
+	// 1. Read full non-4KiB file at aligned dstOff=4096 -> aligned body P2P + RMW tail preserves sentinels.
+	if err := store.ReadDeviceBatch(context.Background(), []DeviceReadReq{{
+		SliceID: 200, SliceLen: len(payload), SliceOff: 0, Len: len(payload), Dst: devBuf, DstOff: 4096,
+	}}); err != nil {
+		t.Fatalf("non-4KiB tail read: %v", err)
+	}
+	if !bytes.Equal(vram[4096:4096+len(payload)], payload) {
+		t.Fatal("tail read data mismatch")
+	}
+	if !bytes.Equal(vram[:4096], bytes.Repeat([]byte{0xA5}, 4096)) ||
+		!bytes.Equal(vram[4096+len(payload):], bytes.Repeat([]byte{0xA5}, vramSize-4096-len(payload))) {
+		t.Fatal("tail read corrupted adjacent VRAM sentinel bytes")
+	}
+
+	// 2. Unaligned dstOff=513 and unaligned sliceOff=333 spanning multiple sectors.
+	for i := range vram {
+		vram[i] = 0xCC
+	}
+
+	const (
+		sliceOff = 333
+		dstOff   = 513
+		readLen  = 12345
+	)
+	if err := store.ReadDeviceBatch(context.Background(), []DeviceReadReq{{
+		SliceID: 200, SliceLen: len(payload), SliceOff: sliceOff, Len: readLen, Dst: devBuf, DstOff: dstOff,
+	}}); err != nil {
+		t.Fatalf("unaligned read: %v", err)
+	}
+	if !bytes.Equal(vram[dstOff:dstOff+readLen], payload[sliceOff:sliceOff+readLen]) {
+		t.Fatal("unaligned read data mismatch")
+	}
+	if !bytes.Equal(vram[:dstOff], bytes.Repeat([]byte{0xCC}, dstOff)) ||
+		!bytes.Equal(vram[dstOff+readLen:], bytes.Repeat([]byte{0xCC}, vramSize-dstOff-readLen)) {
+		t.Fatal("unaligned read corrupted sentinel bytes")
+	}
+
+	// 3. Sparse hole (SliceID == 0) zero-fill via zeroSlot (aligned + unaligned).
+	if err := store.ReadDeviceBatch(context.Background(), []DeviceReadReq{
+		{SliceID: 0, Len: 8192, Dst: devBuf, DstOff: 16384},
+		{SliceID: 0, Len: 777, Dst: devBuf, DstOff: 25000},
+	}); err != nil {
+		t.Fatalf("sparse hole read: %v", err)
+	}
+	if !bytes.Equal(vram[16384:16384+8192], make([]byte, 8192)) ||
+		!bytes.Equal(vram[25000:25000+777], make([]byte, 777)) ||
+		vram[24999] != 0xCC || vram[25777] != 0xCC {
+		t.Fatal("sparse hole zero-fill or sentinel check failed")
+	}
+
+	// 4. Out-of-bounds envelope rejected with EINVAL.
+	err = store.ReadDeviceBatch(context.Background(), []DeviceReadReq{{
+		SliceID: 200, SliceLen: len(payload), SliceOff: 0, Len: 100, Dst: devBuf, DstOff: vramSize - 10,
+	}})
+	if !errors.Is(err, syscall.EINVAL) {
+		t.Fatalf("expected EINVAL for out-of-bounds dst, got %v", err)
+	}
+}
+
+func TestXDSReadVCoalescingWithinSlot(t *testing.T) {
+	const blockSize = 64 << 10
+	store, tr := newTestXDSCachedStore(t, "none", blockSize, 256<<10, 4)
+	defer store.Close()
+
+	payload := make([]byte, blockSize)
+	rand.New(rand.NewSource(7)).Read(payload)
+	writeTestSlice(t, store, 300, payload)
+
+	// Warm via FillCache (verifies CacheManager integration).
+	if err := store.FillCache(300, uint32(len(payload)), nil); err != nil {
+		t.Fatalf("FillCache: %v", err)
+	}
+	var existed bool
+	_ = store.CheckCache(300, uint32(len(payload)), nil, func(ok bool, loc string, size int) {
+		existed = ok
+	})
+	if !existed {
+		t.Fatal("expected block cached after FillCache")
+	}
+
+	vram, devPtr := tr.allocVRAM(64 << 10)
+	devBuf, _ := store.RegisterDeviceBuffer(devPtr, uint64(len(vram)))
+	defer store.UnregisterDeviceBuffer(devBuf)
+
+	// Adjacent source bytes [0..4K) and [4K..8K) scattered to non-contiguous VRAM offsets 32K and 8K.
+	beforeReadv := tr.readvCalls.Load()
+	if err := store.ReadDeviceBatch(context.Background(), []DeviceReadReq{
+		{SliceID: 300, SliceLen: blockSize, SliceOff: 0, Len: 4096, Dst: devBuf, DstOff: 32768},
+		{SliceID: 300, SliceLen: blockSize, SliceOff: 4096, Len: 4096, Dst: devBuf, DstOff: 8192},
+	}); err != nil {
+		t.Fatalf("scatter ReadDeviceBatch: %v", err)
+	}
+	if tr.readvCalls.Load() != beforeReadv+1 {
+		t.Fatalf("expected adjacent source scatter to coalesce into 1 OpReadV")
+	}
+	if !bytes.Equal(vram[32768:32768+4096], payload[0:4096]) ||
+		!bytes.Equal(vram[8192:8192+4096], payload[4096:8192]) {
+		t.Fatal("scatter readv data mismatch")
+	}
+
+	// Verify EvictCache removes block.
+	_ = store.EvictCache(300, uint32(len(payload)), nil)
+	_ = store.CheckCache(300, uint32(len(payload)), nil, func(ok bool, loc string, size int) {
+		existed = ok
+	})
+	if existed {
+		t.Fatal("expected block evicted after EvictCache")
+	}
+}
+
+func TestXDSPinSafetyUnderConcurrentEviction(t *testing.T) {
+	// Tiny cache: 1 blob of 256 KiB = 4 slots (2 reserved + only 2 cache slots!) with 12 distinct blocks.
+	const blockSize = 64 << 10
+	store, tr := newTestXDSCachedStore(t, "none", blockSize, 256<<10, 1)
+	defer store.Close()
+	tr.ioDelay = 50 * time.Microsecond
+
+	const numSlices = 12
+	expected := make([][]byte, numSlices)
+	for i := 0; i < numSlices; i++ {
+		data := bytes.Repeat([]byte{byte(i + 1), byte(i ^ 0x5A)}, blockSize/2)
+		expected[i] = data
+		writeTestSlice(t, store, uint64(500+i), data)
+	}
+
+	const workers = 8
+	var wg sync.WaitGroup
+	errCh := make(chan error, workers)
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func(wid int) {
+			defer wg.Done()
+			vram, devPtr := tr.allocVRAM(blockSize)
+			devBuf, err := store.RegisterDeviceBuffer(devPtr, uint64(len(vram)))
+			if err != nil {
+				errCh <- err
+				return
+			}
+			defer store.UnregisterDeviceBuffer(devBuf)
+
+			for iter := 0; iter < 24; iter++ {
+				idx := (wid + iter*3) % numSlices
+				clear(vram)
+				if err := store.ReadDeviceBatch(context.Background(), []DeviceReadReq{{
+					SliceID: uint64(500 + idx), SliceLen: blockSize, SliceOff: 0, Len: blockSize, Dst: devBuf, DstOff: 0,
+				}}); err != nil {
+					errCh <- err
+					return
+				}
+				if !bytes.Equal(vram, expected[idx]) {
+					errCh <- errors.New("data corruption under concurrent eviction")
+					return
+				}
+			}
+		}(w)
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatalf("concurrent eviction worker failed: %v", err)
+	}
+
+	// Single batch spanning more unique blocks (6) than the entire cache capacity (2 slots),
+	// mixing cached hits and cold misses, must complete cleanly without deadlocking.
+	bigVRAM, bigPtr := tr.allocVRAM(6 * blockSize)
+	bigBuf, err := store.RegisterDeviceBuffer(bigPtr, uint64(len(bigVRAM)))
+	if err != nil {
+		t.Fatalf("RegisterDeviceBuffer big: %v", err)
+	}
+	defer store.UnregisterDeviceBuffer(bigBuf)
+
+	reqs := make([]DeviceReadReq, 6)
+	for i := 0; i < 6; i++ {
+		reqs[i] = DeviceReadReq{
+			SliceID: uint64(500 + i), SliceLen: blockSize, SliceOff: 0, Len: blockSize,
+			Dst: bigBuf, DstOff: uint64(i * blockSize),
+		}
+	}
+	if err := store.ReadDeviceBatch(context.Background(), reqs); err != nil {
+		t.Fatalf("oversized mixed hit/miss batch failed: %v", err)
+	}
+	for i := 0; i < 6; i++ {
+		if !bytes.Equal(bigVRAM[i*blockSize:(i+1)*blockSize], expected[i]) {
+			t.Fatalf("oversized batch block %d data mismatch", i)
+		}
+	}
+}
+
+func TestXDSCPUReadFallbackViaCacheManager(t *testing.T) {
+	const blockSize = 64 << 10
+	store, _ := newTestXDSCachedStore(t, "none", blockSize, 256<<10, 2)
+	defer store.Close()
+
+	payload := make([]byte, 2*blockSize)
+	rand.New(rand.NewSource(123)).Read(payload)
+	writeTestSlice(t, store, 600, payload)
+
+	// Regular CPU ReadAt populates and subsequently hits xdsCache via CacheManager.load().
+	r := store.NewReader(600, len(payload))
+	for pass := 0; pass < 2; pass++ {
+		p := NewOffPage(len(payload))
+		n, err := r.ReadAt(context.Background(), p, 0)
+		if err != nil || n != len(payload) || !bytes.Equal(p.Data, payload) {
+			p.Release()
+			t.Fatalf("pass %d CPU ReadAt failed: n=%d err=%v", pass, n, err)
+		}
+		p.Release()
+	}
+}
+
+// blockingReader simulates an ObjectStorage response body that blocks until released,
+// even after the outer WithTimeout has returned (reproducing P1-1 deterministically).
+type blockingReader struct {
+	started chan struct{}
+	release chan struct{}
+	done    chan struct{}
+	fill    byte
+	left    int
+	once    sync.Once
+}
+
+func (r *blockingReader) Read(p []byte) (int, error) {
+	r.once.Do(func() { close(r.started) })
+	<-r.release
+	if r.left <= 0 {
+		return 0, io.EOF
+	}
+	n := min(len(p), r.left)
+	for i := 0; i < n; i++ {
+		p[i] = r.fill
+	}
+	r.left -= n
+	return n, nil
+}
+
+func (r *blockingReader) Close() error {
+	select {
+	case <-r.done:
+	default:
+		close(r.done)
+	}
+	return nil
+}
+
+type blockingStorage struct {
+	object.ObjectStorage
+	mu      sync.Mutex
+	blocker *blockingReader
+}
+
+func (s *blockingStorage) Get(ctx context.Context, key string, off, limit int64, getters ...object.AttrGetter) (io.ReadCloser, error) {
+	s.mu.Lock()
+	b := s.blocker
+	s.blocker = nil
+	s.mu.Unlock()
+	if b != nil {
+		return b, nil
+	}
+	return s.ObjectStorage.Get(ctx, key, off, limit, getters...)
+}
+
+// TestXDSDownloadTimeoutDoesNotCorruptReusedCPUBuffer reproduces P1-1:
+// After a storage download times out, the timed-out CPU buffer must NOT be returned to cpuPool
+// until the background io.ReadFull goroutine exits, preventing corruption of subsequent callers.
+func TestXDSDownloadTimeoutDoesNotCorruptReusedCPUBuffer(t *testing.T) {
+	for _, algo := range []string{"none", "lz4"} {
+		t.Run(algo, func(t *testing.T) {
+			const blockSize = 64 << 10
+			baseStore, err := object.CreateStorage("mem", "", "", "", "")
+			if err != nil {
+				t.Fatalf("CreateStorage: %v", err)
+			}
+			bs := &blockingStorage{ObjectStorage: baseStore}
+			conf := Config{
+				BlockSize:      blockSize,
+				Compress:       algo,
+				CacheSize:      256 << 10,
+				CacheFullBlock: true,
+				CacheEviction:  EvictionLRU,
+				MaxUpload:      2,
+				MaxDownload:    2,
+				GetTimeout:     25 * time.Millisecond,
+				PutTimeout:     5 * time.Second,
+				BufferSize:     32 << 20,
+			}
+			conf.SelfCheck("test-p1-1")
+			store := NewCachedStore(bs, conf, nil).(*cachedStore)
+			tr := newFakeXDSTransport(256<<10, 4096, 2)
+			xc, err := newXDSCacheWithTransport(tr, &conf, newCacheManagerMetrics(nil))
+			if err != nil {
+				t.Fatalf("newXDSCacheWithTransport: %v", err)
+			}
+			store.bcache = xc
+			defer store.Close()
+
+			br := &blockingReader{
+				started: make(chan struct{}),
+				release: make(chan struct{}),
+				done:    make(chan struct{}),
+				fill:    0xAA,
+				left:    blockSize,
+			}
+			bs.mu.Lock()
+			bs.blocker = br
+			bs.mu.Unlock()
+
+			_, devPtr := tr.allocVRAM(blockSize)
+			devBuf, err := store.RegisterDeviceBuffer(devPtr, blockSize)
+			if err != nil {
+				t.Fatalf("RegisterDeviceBuffer: %v", err)
+			}
+			defer store.UnregisterDeviceBuffer(devBuf)
+
+			// Trigger cold read that times out while br.Read is still blocked.
+			err = store.ReadDeviceBatch(context.Background(), []DeviceReadReq{{
+				SliceID: 701, SliceLen: blockSize, SliceOff: 0, Len: blockSize, Dst: devBuf, DstOff: 0,
+			}})
+			if err == nil {
+				t.Fatal("expected timeout error from slow storage reader")
+			}
+			<-br.started
+
+			// Borrow a CPU buffer now, fill with 0xBB, then release the old timed-out reader writing 0xAA.
+			nextBuf, err := xc.acquireCPUBuf(context.Background())
+			if err != nil {
+				t.Fatalf("acquireCPUBuf after timeout: %v", err)
+			}
+			for i := range nextBuf.buf.Data {
+				nextBuf.buf.Data[i] = 0xBB
+			}
+			close(br.release)
+			<-br.done
+			// Allow goroutine defer to finish releasing the old buffer.
+			time.Sleep(15 * time.Millisecond)
+
+			for i, b := range nextBuf.buf.Data[:blockSize] {
+				if b != 0xBB {
+					t.Fatalf("reused CPU buffer corrupted at byte %d: got 0x%02x, want 0xBB", i, b)
+				}
+			}
+			nextBuf.release()
+		})
+	}
+}
+
+// TestXDSCPUHitAndConcurrentMissNoDeadlock reproduces P1-2:
+// With 1 data slot and 2 CPU buffers, a CPU hit holding the only slot pin while 2 misses run
+// concurrently must NOT deadlock; plus mixed CPU+GPU saturated concurrency and ctx cancellation.
+func TestXDSCPUHitAndConcurrentMissNoDeadlock(t *testing.T) {
+	const blockSize = 64 << 10
+	// 1 blob of 192 KiB = 3 slots = 2 reserved (zero + staging) + EXACTLY 1 data slot!
+	// MaxDownload = 2 => cpuPoolCap = 2.
+	storage, err := object.CreateStorage("mem", "", "", "", "")
+	if err != nil {
+		t.Fatalf("CreateStorage: %v", err)
+	}
+	conf := Config{
+		BlockSize:      blockSize,
+		Compress:       "none",
+		CacheSize:      192 << 10,
+		CacheFullBlock: true,
+		CacheEviction:  EvictionLRU,
+		MaxUpload:      4,
+		MaxDownload:    2,
+		GetTimeout:     5 * time.Second,
+		PutTimeout:     5 * time.Second,
+		BufferSize:     32 << 20,
+	}
+	conf.SelfCheck("test-p1-2")
+	store := NewCachedStore(storage, conf, nil).(*cachedStore)
+	tr := newFakeXDSTransport(192<<10, 4096, 1)
+	xc, err := newXDSCacheWithTransport(tr, &conf, newCacheManagerMetrics(nil))
+	if err != nil {
+		t.Fatalf("newXDSCacheWithTransport: %v", err)
+	}
+	store.bcache = xc
+	defer store.Close()
+
+	data0 := bytes.Repeat([]byte{0x11}, blockSize)
+	data1 := bytes.Repeat([]byte{0x22}, blockSize)
+	data2 := bytes.Repeat([]byte{0x33}, blockSize)
+	writeTestSlice(t, store, 800, data0)
+	writeTestSlice(t, store, 801, data1)
+	writeTestSlice(t, store, 802, data2)
+
+	// Populate the sole data slot with slice 800.
+	if err := store.FillCache(800, blockSize, nil); err != nil {
+		t.Fatalf("FillCache 800: %v", err)
+	}
+
+	// Step 1: CPU hit opens and pins the only data slot.
+	key0 := sliceForRead(800, blockSize, store).key(0)
+	rc, err := xc.load(key0)
+	if err != nil {
+		t.Fatalf("xc.load(%s): %v", key0, err)
+	}
+
+	// Step 2: Launch 2 concurrent misses (equal to cpuPoolCap) while slot 0 is pinned.
+	missDone := make(chan error, 2)
+	for _, sid := range []uint64{801, 802} {
+		go func(id uint64) {
+			vram, ptr := tr.allocVRAM(blockSize)
+			dbuf, err := store.RegisterDeviceBuffer(ptr, blockSize)
+			if err != nil {
+				missDone <- err
+				return
+			}
+			defer store.UnregisterDeviceBuffer(dbuf)
+			err = store.ReadDeviceBatch(context.Background(), []DeviceReadReq{{
+				SliceID: id, SliceLen: blockSize, SliceOff: 0, Len: blockSize, Dst: dbuf, DstOff: 0,
+			}})
+			if err == nil {
+				want := data1
+				if id == 802 {
+					want = data2
+				}
+				if !bytes.Equal(vram, want) {
+					err = errors.New("miss data mismatch")
+				}
+			}
+			missDone <- err
+		}(sid)
+	}
+
+	// Give the 2 misses time to enter acquireSlot().
+	time.Sleep(20 * time.Millisecond)
+
+	// Step 3: Verify cancelable wait works on a 3rd miss while slot is pinned.
+	cctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	_, _, _, cerr := xc.acquireSlot(cctx)
+	cancel()
+	if !errors.Is(cerr, context.DeadlineExceeded) {
+		t.Fatalf("expected context.DeadlineExceeded on pinned slot wait, got %v", cerr)
+	}
+
+	// Step 4: CPU hit MUST still be able to acquire a CPU buffer and complete ReadAt() without deadlock!
+	readDone := make(chan error, 1)
+	go func() {
+		buf := make([]byte, blockSize)
+		n, rerr := rc.ReadAt(buf, 0)
+		_ = rc.Close()
+		if rerr != nil || n != blockSize || !bytes.Equal(buf, data0) {
+			readDone <- errors.New("cpu hit read mismatch or error")
+			return
+		}
+		readDone <- nil
+	}()
+
+	select {
+	case err := <-readDone:
+		if err != nil {
+			t.Fatalf("CPU hit ReadAt failed: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		_ = rc.Close()
+		t.Fatal("DEADLOCK: CPU hit blocked waiting for CPU buffer held by misses")
+	}
+
+	// Both concurrent misses must now complete cleanly.
+	for i := 0; i < 2; i++ {
+		select {
+		case err := <-missDone:
+			if err != nil {
+				t.Fatalf("miss %d failed: %v", i, err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("miss %d hung after CPU hit released pin", i)
+		}
+	}
+
+	// Step 5: Saturated mixed CPU + GPU concurrent stress on the 1-slot cache.
+	var wg sync.WaitGroup
+	errCh := make(chan error, 12)
+	for w := 0; w < 6; w++ {
+		wg.Add(2)
+		go func(wid int) {
+			defer wg.Done()
+			vram, ptr := tr.allocVRAM(blockSize)
+			dbuf, err := store.RegisterDeviceBuffer(ptr, blockSize)
+			if err != nil {
+				errCh <- err
+				return
+			}
+			defer store.UnregisterDeviceBuffer(dbuf)
+			for i := 0; i < 10; i++ {
+				id := uint64(800 + (wid+i)%3)
+				if err := store.ReadDeviceBatch(context.Background(), []DeviceReadReq{{
+					SliceID: id, SliceLen: blockSize, SliceOff: 0, Len: blockSize, Dst: dbuf, DstOff: 0,
+				}}); err != nil {
+					errCh <- err
+					return
+				}
+				_ = vram
+			}
+		}(w)
+		go func(wid int) {
+			defer wg.Done()
+			for i := 0; i < 10; i++ {
+				id := uint64(800 + (wid+i+1)%3)
+				p := NewOffPage(blockSize)
+				_, err := store.NewReader(id, blockSize).ReadAt(context.Background(), p, 0)
+				p.Release()
+				if err != nil {
+					errCh <- err
+					return
+				}
+			}
+		}(w)
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatalf("mixed CPU+GPU saturated stress error: %v", err)
+	}
+}
+
+// TestXDSCloseWaitsForActiveCPUUsers verifies Boundary #4:
+// cache.close() must NOT call FreeCPUBuffer while an active fillFn still holds a CPU buffer.
+func TestXDSCloseWaitsForActiveCPUUsers(t *testing.T) {
+	const blockSize = 64 << 10
+	store, tr := newTestXDSCachedStore(t, "none", blockSize, 256<<10, 2)
+	xc := store.xdsCache()
+
+	inFill := make(chan struct{})
+	releaseFill := make(chan struct{})
+	fillDone := make(chan error, 1)
+	go func() {
+		_, err := xc.populateAndPin(context.Background(), "close-race-key", blockSize, func(_ context.Context, cbuf *xdsCPUBuf) error {
+			close(inFill)
+			<-releaseFill
+			// Touch CPU buffer slice right before returning: must still be valid (not freed yet).
+			cbuf.buf.Data[0] = 0x77
+			return nil
+		})
+		fillDone <- err
+	}()
+	<-inFill
+
+	closeDone := make(chan struct{})
+	go func() {
+		_ = store.Close()
+		close(closeDone)
+	}()
+
+	time.Sleep(30 * time.Millisecond)
+	if tr.freeCPUCalls.Load() != 0 {
+		t.Fatalf("FreeCPUBuffer called %d times while fillFn still held CPU buffer", tr.freeCPUCalls.Load())
+	}
+
+	close(releaseFill)
+	<-fillDone
+	select {
+	case <-closeDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Close hung after active CPU user finished")
+	}
+	if tr.freeCPUCalls.Load() == 0 {
+		t.Fatal("expected FreeCPUBuffer to be called after active CPU users finished")
+	}
+}
+
+// TestXDSCrossStoreDeviceBufferRejected verifies Go-layer P1-5 ownership enforcement.
+func TestXDSCrossStoreDeviceBufferRejected(t *testing.T) {
+	const blockSize = 64 << 10
+	storeA, _ := newTestXDSCachedStore(t, "none", blockSize, 256<<10, 2)
+	defer storeA.Close()
+	storeB, trB := newTestXDSCachedStore(t, "none", blockSize, 256<<10, 2)
+	defer storeB.Close()
+
+	writeTestSlice(t, storeA, 900, bytes.Repeat([]byte{0x42}, blockSize))
+	_, ptrB := trB.allocVRAM(blockSize)
+	bufB, err := storeB.RegisterDeviceBuffer(ptrB, blockSize)
+	if err != nil {
+		t.Fatalf("RegisterDeviceBuffer B: %v", err)
+	}
+	defer storeB.UnregisterDeviceBuffer(bufB)
+
+	err = storeA.ReadDeviceBatch(context.Background(), []DeviceReadReq{{
+		SliceID: 900, SliceLen: blockSize, SliceOff: 0, Len: blockSize, Dst: bufB, DstOff: 0,
+	}})
+	if !errors.Is(err, syscall.EINVAL) {
+		t.Fatalf("expected EINVAL when reading into foreign store DeviceBuffer, got %v", err)
+	}
+	if uerr := storeA.UnregisterDeviceBuffer(bufB); !errors.Is(uerr, syscall.EINVAL) {
+		t.Fatalf("expected EINVAL when unregistering foreign store DeviceBuffer, got %v", uerr)
+	}
+}
+
+// TestXDSQuarantineOnTimedOutDMA verifies timed-out CPU buffers are quarantined and never freed/reused.
+func TestXDSQuarantineOnTimedOutDMA(t *testing.T) {
+	const blockSize = 64 << 10
+	store, tr := newTestXDSCachedStore(t, "none", blockSize, 256<<10, 2)
+	xc := store.xdsCache()
+
+	tr.mu.Lock()
+	tr.failNextExec = true
+	tr.mu.Unlock()
+
+	_, err := xc.populateAndPin(context.Background(), "timeout-key", blockSize, func(_ context.Context, cbuf *xdsCPUBuf) error {
+		clear(cbuf.buf.Data[:blockSize])
+		return nil
+	})
+	if !errors.Is(err, xdsclient.ErrTimeout) {
+		t.Fatalf("expected ErrTimeout, got %v", err)
+	}
+
+	// Count quarantined buffers before closing.
+	quarantined := 0
+	xc.cpuMu.Lock()
+	totalCPUs := len(xc.cpuAll)
+	for _, b := range xc.cpuAll {
+		if b.quarantined.Load() {
+			quarantined++
+		}
+	}
+	xc.cpuMu.Unlock()
+	if quarantined != 1 {
+		t.Fatalf("expected 1 quarantined CPU buffer, got %d", quarantined)
+	}
+
+	_ = store.Close()
+	if got := tr.freeCPUCalls.Load(); got != int64(totalCPUs-1) {
+		t.Fatalf("expected FreeCPUBuffer to skip quarantined buffer (want %d frees, got %d)", totalCPUs-1, got)
+	}
+}

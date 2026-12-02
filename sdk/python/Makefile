@@ -39,9 +39,16 @@ ifneq ($(strip $(REVISION)),) # Use git clone
 		   -X $(PKG).revisionDate=$(REVISIONDATE)
 endif
 
+XDS ?= $(if $(wildcard ../../xDS/include/xds/client.h),1,0)
+ifeq ($(XDS),1)
+	XDS_TAGS := -tags xds
+else
+	XDS_TAGS :=
+endif
+
 # libjfs is located in the sdk/java/libjfs
 libjfs:
-	go build -buildmode c-shared -ldflags="$(LDFLAGS)" -o $(LIBJFS) ../java/libjfs
+	go build $(XDS_TAGS) -buildmode c-shared -ldflags="$(LDFLAGS)" -o $(LIBJFS) ../java/libjfs
 
 libjfs.so: libjfs
 

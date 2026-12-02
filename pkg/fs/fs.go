@@ -1269,7 +1269,7 @@ func (fs *FileSystem) Create(ctx meta.Context, p string, mode uint16, umask uint
 		fi := AttrToFileInfo(inode, attr)
 		fi.name = nd.name
 		f = &File{}
-		f.flags = vfs.MODE_MASK_W
+		f.flags = vfs.MODE_MASK_R | vfs.MODE_MASK_W
 		f.path = p
 		f.inode = fi.inode
 		f.info = fi
@@ -1294,6 +1294,9 @@ func (fs *FileSystem) Close() error {
 	if buffer != nil {
 		fs.logBuffer = nil
 		close(buffer)
+	}
+	if ds, ok := fs.store.(chunk.DeviceStore); ok {
+		_ = ds.Close()
 	}
 	return fs.Meta().CloseSession()
 }

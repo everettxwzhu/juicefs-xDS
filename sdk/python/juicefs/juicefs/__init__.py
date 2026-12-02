@@ -1,1 +1,1 @@
-from .juicefs import Client
+from .juicefs import Client, DeviceBuffer
