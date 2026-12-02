@@ -409,6 +409,7 @@ func getChunkConf(c *cli.Context, format *meta.Format) *chunk.Config {
 		OSCache:           os.Getenv("JFS_DROP_OSCACHE") == "",
 		AutoCreate:        true,
 		XDSService:        c.String("xds-service"),
+		XDSCacheSize:      utils.ParseBytes(c, "xds-cache-size", 'M'),
 		XDSRank:           uint32(max(0, c.Int("xds-rank"))),
 		XDSWorldSize:      uint32(max(0, c.Int("xds-world-size"))),
 		XDSQueueDepth:     c.Int("xds-queue-depth"),

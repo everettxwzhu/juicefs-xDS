@@ -29,10 +29,7 @@ import (
 	"github.com/juicedata/juicefs/pkg/xdsclient"
 )
 
-var (
-	errXDSNotSupported = errors.New("xds cache does not support staging")
-	errXDSCacheFull    = errors.New("xds cache is full")
-)
+var errXDSCacheFull = errors.New("xds cache is full")
 
 const (
 	defaultXDSIOUTimeout = 30 * time.Second
@@ -109,7 +106,9 @@ type xdsLoadCall struct {
 	err       error
 }
 
-// xdsCache implements CacheManager and direct NVMe-to-VRAM caching on top of xds_service.
+// xdsCache implements an independent bypass NVMe-to-VRAM block cache on top of xds_service.
+// Regular CPU/POSIX I/O stays on JuiceFS's native CacheManager; xdsCache serves device-memory
+// reads (and explicit warmup/invalidation) without polluting or blocking the CPU path.
 //
 // Strict global resource acquisition order (deadlock-free DAG):
 //
@@ -125,10 +124,8 @@ type xdsCache struct {
 	slotSize    uint64
 	slotsPerBlb uint32
 	maxBlobs    int
-	maxItems    int64
 	eviction    string
 	ioTimeout   time.Duration
-	metrics     *cacheManagerMetrics
 
 	// Reserved slots allocated at startup for hardware-agnostic zero-fill and unaligned RMW.
 	zeroBlob    uintptr
@@ -167,7 +164,7 @@ func alignDownU64(v, align uint64) uint64 {
 	return v &^ (align - 1)
 }
 
-func newXDSCache(config *Config, metrics *cacheManagerMetrics) (*xdsCache, error) {
+func newXDSCache(config *Config) (*xdsCache, error) {
 	cli, err := xdsclient.Connect(xdsclient.Config{
 		ServiceName: config.XDSService,
 		Rank:        config.XDSRank,
@@ -177,7 +174,7 @@ func newXDSCache(config *Config, metrics *cacheManagerMetrics) (*xdsCache, error
 	if err != nil {
 		return nil, err
 	}
-	xc, err := newXDSCacheWithTransport(cli, config, metrics)
+	xc, err := newXDSCacheWithTransport(cli, config)
 	if err != nil {
 		_ = cli.Close()
 		return nil, err
@@ -185,7 +182,7 @@ func newXDSCache(config *Config, metrics *cacheManagerMetrics) (*xdsCache, error
 	return xc, nil
 }
 
-func newXDSCacheWithTransport(client xdsTransport, config *Config, metrics *cacheManagerMetrics) (*xdsCache, error) {
+func newXDSCacheWithTransport(client xdsTransport, config *Config) (*xdsCache, error) {
 	meta := client.Meta()
 	if meta.IOUnitSize == 0 || meta.IOUnitSize&(meta.IOUnitSize-1) != 0 {
 		return nil, fmt.Errorf("xds: invalid io_unit_size %d", meta.IOUnitSize)
@@ -200,8 +197,8 @@ func newXDSCacheWithTransport(client xdsTransport, config *Config, metrics *cach
 		return nil, fmt.Errorf("xds: service reports zero blob capacity")
 	}
 	maxBlobs := serviceBlobs
-	if config.CacheSize > 0 {
-		wantBlobs := int((config.CacheSize + meta.BlobSizeBytes - 1) / meta.BlobSizeBytes)
+	if config.XDSCacheSize > 0 {
+		wantBlobs := int((config.XDSCacheSize + meta.BlobSizeBytes - 1) / meta.BlobSizeBytes)
 		if wantBlobs < 1 {
 			wantBlobs = 1
 		}
@@ -233,10 +230,8 @@ func newXDSCacheWithTransport(client xdsTransport, config *Config, metrics *cach
 		slotSize:    slotSize,
 		slotsPerBlb: slotsPerBlob,
 		maxBlobs:    maxBlobs,
-		maxItems:    config.CacheItems,
 		eviction:    config.CacheEviction,
 		ioTimeout:   timeout,
-		metrics:     metrics,
 		cpuPool:     make(chan *xdsCPUBuf, poolCap),
 		cpuPoolCap:  poolCap,
 		closeCh:     make(chan struct{}),
@@ -569,16 +564,6 @@ func (c *xdsCache) acquireSlot(ctx context.Context) (uint32, uintptr, uint64, er
 		if err := c.client.Faulted(); err != nil {
 			return 0, 0, 0, err
 		}
-		if c.maxItems > 0 && int64(len(c.entries)) >= c.maxItems {
-			if c.eviction == EvictionNone {
-				return 0, 0, 0, errXDSCacheFull
-			}
-			if slot, bh, bo, ok := c.evictOneLocked(); ok {
-				return slot, bh, bo, nil
-			}
-			c.cond.Wait()
-			continue
-		}
 		if n := len(c.freeSlots); n > 0 {
 			slot := c.freeSlots[n-1]
 			c.freeSlots = c.freeSlots[:n-1]
@@ -635,9 +620,6 @@ func (c *xdsCache) evictOneLocked() (uint32, uintptr, uint64, bool) {
 		c.lruRemoveLocked(e)
 		c.used -= int64(e.size)
 		e.evicted = true
-		if c.metrics != nil {
-			c.metrics.cacheEvicts.Add(1)
-		}
 		return e.slot, e.blobHandle, e.blobOff, true
 	}
 	return 0, 0, 0, false
@@ -744,10 +726,6 @@ func (c *xdsCache) populateAndPin(ctx context.Context, key string, blockSize int
 		c.entries[key] = e
 		c.lruPushFrontLocked(e)
 		c.used += int64(blockSize)
-		if c.metrics != nil {
-			c.metrics.cacheWrites.Add(1)
-			c.metrics.cacheWriteBytes.Add(float64(blockSize))
-		}
 		call.entry = e
 	} else {
 		if err == nil {
@@ -915,32 +893,48 @@ func (c *xdsCache) writeDeviceSubSectorRMW(ctx context.Context, dst *DeviceBuffe
 	}}, c.ioTimeout)
 }
 
-// --- CacheManager implementation ---
+// --- Bypass cache maintenance & unaligned CPU-staging read helpers ---
 
-func (c *xdsCache) cache(key string, p *Page, force, dropCache bool) {
-	if c.closed.Load() || p == nil || len(p.Data) == 0 {
-		return
+// readEntryCPU reads dst from an already-pinned xDS slot into host memory via a pooled CPU buffer.
+// Returns quarantined=true if an xDS DMA timed out with uncompleted DMA so the caller keeps e pinned.
+func (c *xdsCache) readEntryCPU(ctx context.Context, e *xdsEntry, off int, dst []byte) (quarantined bool, err error) {
+	if len(dst) == 0 {
+		return false, nil
 	}
-	if e := c.pin(key); e != nil {
-		c.unpin(e)
-		return
+	if off < 0 || off+len(dst) > int(e.size) {
+		return false, io.ErrUnexpectedEOF
 	}
-	e, err := c.populateAndPin(context.Background(), key, len(p.Data), func(_ context.Context, cbuf *xdsCPUBuf) error {
-		copy(cbuf.buf.Data[:len(p.Data)], p.Data)
-		return nil
-	})
+	alignedStart := alignDownU64(uint64(off), c.ioUnit)
+	alignedEnd := alignUpU64(uint64(off+len(dst)), c.ioUnit)
+	alignedLen := alignedEnd - alignedStart
+
+	cbuf, err := c.acquireCPUBuf(ctx)
 	if err != nil {
-		if !errors.Is(err, errXDSCacheFull) && !errors.Is(err, xdsclient.ErrClosed) {
-			logger.Warnf("xds cache write %s (%d bytes): %v", key, len(p.Data), err)
-		} else if errors.Is(err, errXDSCacheFull) && c.metrics != nil {
-			c.metrics.cacheDrops.Add(1)
-		}
-		return
+		return false, err
 	}
-	c.unpin(e)
+	defer cbuf.release()
+
+	if err := c.client.ExecOps([]xdsclient.IOOp{{
+		Kind:         xdsclient.OpRead,
+		BlobHandle:   e.blobHandle,
+		BlobOffset:   e.blobOff + alignedStart,
+		BufferRef:    cbuf.buf.Ref,
+		BufferOffset: 0,
+		Size:         alignedLen,
+	}}, c.ioTimeout); err != nil {
+		if c.client.HasUncompletedDMA() {
+			cbuf.quarantine()
+			return true, err
+		}
+		return false, err
+	}
+
+	delta := uint64(off) - alignedStart
+	copy(dst, cbuf.buf.Data[delta:delta+uint64(len(dst))])
+	return false, nil
 }
 
-func (c *xdsCache) remove(key string, staging bool) {
+func (c *xdsCache) remove(key string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.closed.Load() {
@@ -960,14 +954,6 @@ func (c *xdsCache) remove(key string, staging bool) {
 	}
 }
 
-func (c *xdsCache) load(key string) (ReadCloser, error) {
-	e := c.pin(key)
-	if e == nil {
-		return nil, errNotCached
-	}
-	return &xdsBlockReader{cache: c, entry: e}, nil
-}
-
 func (c *xdsCache) exist(key string) (string, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -982,85 +968,8 @@ func (c *xdsCache) exist(key string) (string, bool) {
 	return "xds:" + c.serviceName, true
 }
 
-func (c *xdsCache) uploaded(key string, size int) {}
-func (c *xdsCache) stage(key string, data []byte, tierID uint8) (string, error) {
-	return "", errXDSNotSupported
-}
-func (c *xdsCache) removeStage(key string) error     { return nil }
-func (c *xdsCache) isEmpty() bool                    { return c.closed.Load() }
-func (c *xdsCache) getMetrics() *cacheManagerMetrics { return c.metrics }
-
 func (c *xdsCache) stats() (int64, int64) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return int64(len(c.entries)), c.used
 }
-
-func (c *xdsCache) usedMemory() int64 {
-	c.cpuMu.Lock()
-	n := len(c.cpuAll)
-	c.cpuMu.Unlock()
-	return int64(n) * int64(c.slotSize)
-}
-
-// xdsBlockReader provides CPU ReadAt access to a pinned xDS cached block (used by POSIX/FUSE reads).
-type xdsBlockReader struct {
-	cache       *xdsCache
-	entry       *xdsEntry
-	closed      atomic.Bool
-	quarantined atomic.Bool
-}
-
-func (r *xdsBlockReader) ReadAt(p []byte, off int64) (int, error) {
-	if len(p) == 0 {
-		return 0, nil
-	}
-	if off < 0 || off >= int64(r.entry.size) {
-		return 0, io.EOF
-	}
-	want := int64(len(p))
-	if off+want > int64(r.entry.size) {
-		want = int64(r.entry.size) - off
-	}
-	ioUnit := r.cache.ioUnit
-	alignedStart := alignDownU64(uint64(off), ioUnit)
-	alignedEnd := alignUpU64(uint64(off+want), ioUnit)
-	alignedLen := alignedEnd - alignedStart
-
-	cbuf, err := r.cache.acquireCPUBuf(context.Background())
-	if err != nil {
-		return 0, err
-	}
-	defer cbuf.release()
-
-	if err := r.cache.client.ExecOps([]xdsclient.IOOp{{
-		Kind:         xdsclient.OpRead,
-		BlobHandle:   r.entry.blobHandle,
-		BlobOffset:   r.entry.blobOff + alignedStart,
-		BufferRef:    cbuf.buf.Ref,
-		BufferOffset: 0,
-		Size:         alignedLen,
-	}}, r.cache.ioTimeout); err != nil {
-		if r.cache.client.HasUncompletedDMA() {
-			cbuf.quarantine()
-			r.quarantined.Store(true)
-		}
-		return 0, err
-	}
-
-	delta := uint64(off) - alignedStart
-	copy(p[:want], cbuf.buf.Data[delta:delta+uint64(want)])
-	if want < int64(len(p)) {
-		return int(want), io.EOF
-	}
-	return int(want), nil
-}
-
-func (r *xdsBlockReader) Close() error {
-	if r.closed.CompareAndSwap(false, true) && !r.quarantined.Load() {
-		r.cache.unpin(r.entry)
-	}
-	return nil
-}
-
-var _ CacheManager = (*xdsCache)(nil)

@@ -199,6 +199,30 @@ class TestDeviceBufferSDK(unittest.TestCase):
         finally:
             jfs._release_quarantined_owner(hid)
 
+    def test_client_bypass_cache_config_defaults(self):
+        import json
+        from unittest import mock
+
+        captured = []
+
+        class CaptureLib(FakeLib):
+            def jfs_init(self, tid, pid, name, conf_json, user, groups, su, sg):
+                captured.append(json.loads(conf_json.decode()))
+                return 303
+
+        with mock.patch.object(jfs, "JuiceFSLib", return_value=CaptureLib()):
+            c1 = jfs.Client("vol", "sqlite3://test.db", xds_service="jfs_xds")
+            c1.close(terminate=False)
+            c2 = jfs.Client("vol", "sqlite3://test.db", xds_service="jfs_xds", cache_size="0", xds_cache_size="32M")
+            c2.close(terminate=False)
+
+        self.assertEqual(captured[0]["cacheDir"], "memory")
+        self.assertEqual(captured[0]["cacheSize"], "100M")
+        self.assertEqual(captured[0]["xdsService"], "jfs_xds")
+        self.assertEqual(captured[0]["xdsCacheSize"], "0")
+        self.assertEqual(captured[1]["cacheSize"], "0")
+        self.assertEqual(captured[1]["xdsCacheSize"], "32M")
+
 
 if __name__ == "__main__":
     unittest.main()

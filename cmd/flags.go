@@ -281,7 +281,12 @@ func dataCacheFlags() []cli.Flag {
 		},
 		&cli.StringFlag{
 			Name:  "xds-service",
-			Usage: "xDS service name to use as high-speed NVMe/P2P block cache",
+			Usage: "xDS service name for bypass NVMe-to-device P2P cache",
+		},
+		&cli.StringFlag{
+			Name:  "xds-cache-size",
+			Value: "0",
+			Usage: "size limit of xDS bypass cache in MiB (0 means full xds_service capacity)",
 		},
 		&cli.IntFlag{
 			Name:  "xds-rank",

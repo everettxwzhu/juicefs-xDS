@@ -185,6 +185,9 @@ func (s *rSlice) Remove() error {
 		key := s.key(i)
 		s.store.removePending(key)
 		s.store.bcache.remove(key, true)
+		if s.store.xds != nil {
+			s.store.xds.remove(key)
+		}
 	}
 
 	var err error
@@ -555,6 +558,7 @@ type Config struct {
 	Readahead              int
 	Prefetch               int
 	XDSService             string
+	XDSCacheSize           uint64
 	XDSRank                uint32
 	XDSWorldSize           uint32
 	XDSQueueDepth          int
@@ -594,11 +598,8 @@ func (c *Config) SelfCheck(uuid string) {
 		if c.XDSQueueDepth <= 0 {
 			c.XDSQueueDepth = 64
 		}
-		if c.Writeback {
-			logger.Warnf("writeback is not supported in xDS cache mode")
-			c.Writeback = false
-		}
-	} else if c.CacheDir != "memory" {
+	}
+	if c.CacheDir != "memory" {
 		ds := utils.SplitDir(c.CacheDir)
 		for i := range ds {
 			ds[i] = filepath.Join(ds[i], uuid)
@@ -672,12 +673,13 @@ func (c *Config) parseHours() (start, end int, err error) {
 }
 
 func (c *Config) CacheEnabled() bool {
-	return c.CacheSize > 0 || c.XDSService != ""
+	return c.CacheSize > 0
 }
 
 type cachedStore struct {
 	storage         object.ObjectStorage
 	bcache          CacheManager
+	xds             *xdsCache
 	fetcher         *prefetcher
 	conf            Config
 	group           *Controller
@@ -897,23 +899,22 @@ func NewCachedStoreE(storage object.ObjectStorage, config Config, reg prometheus
 	}
 	if config.XDSService != "" {
 		var err error
-		store.bcache, err = newXDSCache(&config, newCacheManagerMetrics(reg))
+		store.xds, err = newXDSCache(&config)
 		if err != nil {
 			return nil, err
 		}
-	} else {
-		store.bcache = newCacheManager(&config, reg, func(key, fpath string, force bool) bool {
-			if !store.conf.Writeback {
-				return false
-			}
-			if fi, err := os.Stat(fpath); err == nil {
-				return store.addDelayedStaging(key, fpath, fi.ModTime(), force)
-			} else {
-				logger.Warnf("Stat staging block %s: %s", fpath, err)
-				return false
-			}
-		})
 	}
+	store.bcache = newCacheManager(&config, reg, func(key, fpath string, force bool) bool {
+		if !store.conf.Writeback {
+			return false
+		}
+		if fi, err := os.Stat(fpath); err == nil {
+			return store.addDelayedStaging(key, fpath, fi.ModTime(), force)
+		} else {
+			logger.Warnf("Stat staging block %s: %s", fpath, err)
+			return false
+		}
+	})
 
 	if mgr, ok := store.bcache.(*cacheManager); ok {
 		fallbackConfig := config
@@ -1059,6 +1060,26 @@ func (store *cachedStore) regMetrics(reg prometheus.Registerer) {
 		func() float64 {
 			return float64(len(store.currentUpload))
 		}))
+	if store.xds != nil {
+		reg.MustRegister(prometheus.NewGaugeFunc(
+			prometheus.GaugeOpts{
+				Name: "xds_cache_blocks",
+				Help: "number of blocks cached in xDS bypass cache",
+			},
+			func() float64 {
+				cnt, _ := store.xds.stats()
+				return float64(cnt)
+			}))
+		reg.MustRegister(prometheus.NewGaugeFunc(
+			prometheus.GaugeOpts{
+				Name: "xds_cache_bytes",
+				Help: "number of bytes cached in xDS bypass cache",
+			},
+			func() float64 {
+				_, used := store.xds.stats()
+				return float64(used)
+			}))
+	}
 }
 
 func (store *cachedStore) shouldCache(size int) bool {
@@ -1250,6 +1271,27 @@ func (s *rSlice) blockIndexes(parts []Range) []int {
 func (store *cachedStore) FillCache(id uint64, size uint32, parts []Range) error {
 	r := sliceForRead(id, int(size), store)
 	var err error
+	if store.xds != nil {
+		for _, i := range r.blockIndexes(parts) {
+			k := r.key(i)
+			if _, existed := store.xds.exist(k); existed {
+				continue
+			}
+			bsize := parseObjOrigSize(k)
+			if bsize == 0 || bsize > store.conf.BlockSize {
+				logger.Warnf("Invalid size: %s %d", k, bsize)
+				continue
+			}
+			e, eErr := store.populateXDSBlock(context.TODO(), store.xds, k, bsize)
+			if eErr != nil {
+				logger.Warnf("Failed to warm xds key: %s %s", k, eErr)
+				err = eErr
+				continue
+			}
+			store.xds.unpin(e)
+		}
+		return err
+	}
 	for _, i := range r.blockIndexes(parts) {
 		k := r.key(i)
 		if _, existed := store.bcache.exist(k); existed { // already cached
@@ -1281,7 +1323,11 @@ func (store *cachedStore) FillCache(id uint64, size uint32, parts []Range) error
 func (store *cachedStore) EvictCache(id uint64, size uint32, parts []Range) error {
 	r := sliceForRead(id, int(size), store)
 	for _, i := range r.blockIndexes(parts) {
-		store.bcache.remove(r.key(i), false)
+		k := r.key(i)
+		store.bcache.remove(k, false)
+		if store.xds != nil {
+			store.xds.remove(k)
+		}
 	}
 	return nil
 }
@@ -1291,7 +1337,16 @@ func (store *cachedStore) CheckCache(id uint64, size uint32, parts []Range, hand
 	var loc string
 	var existed bool
 	for _, i := range r.blockIndexes(parts) {
-		loc, existed = store.bcache.exist(r.key(i))
+		k := r.key(i)
+		if store.xds != nil {
+			if loc, existed = store.xds.exist(k); existed {
+				if handler != nil {
+					handler(true, loc, r.blockSize(i))
+				}
+				continue
+			}
+		}
+		loc, existed = store.bcache.exist(k)
 		if handler != nil {
 			handler(existed, loc, r.blockSize(i))
 		}

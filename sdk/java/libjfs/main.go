@@ -430,6 +430,7 @@ type javaConf struct {
 	SuperFS bool `json:"superFs,omitempty"`
 
 	XDSService    string `json:"xdsService,omitempty"`
+	XDSCacheSize  string `json:"xdsCacheSize,omitempty"`
 	XDSRank       uint32 `json:"xdsRank,omitempty"`
 	XDSWorldSize  uint32 `json:"xdsWorldSize,omitempty"`
 	XDSQueueDepth int    `json:"xdsQueueDepth,omitempty"`
@@ -745,6 +746,10 @@ func jfs_init(credentialPtr uintptr, count int32, cname, cjsonConf, cuser, group
 		}
 		uploadLimit := utils.ParseMbpsStr("upload-limit", jConf.UploadLimit)
 		downloadLimit := utils.ParseMbpsStr("download-limit", jConf.DownloadLimit)
+		var xdsCacheSize uint64
+		if jConf.XDSCacheSize != "" {
+			xdsCacheSize = utils.ParseBytesStr("xds-cache-size", jConf.XDSCacheSize, 'M')
+		}
 		chunkConf := chunk.Config{
 			BlockSize:         format.BlockSize * 1024,
 			Compress:          format.Compression,
@@ -773,6 +778,7 @@ func jfs_init(credentialPtr uintptr, count int32, cname, cjsonConf, cuser, group
 			BufferSize:        utils.ParseBytesStr("memory-size", jConf.MemorySize, 'M'),
 			Readahead:         int(utils.ParseBytesStr("max-readahead", jConf.Readahead, 'M')),
 			XDSService:        jConf.XDSService,
+			XDSCacheSize:      xdsCacheSize,
 			XDSRank:           jConf.XDSRank,
 			XDSWorldSize:      jConf.XDSWorldSize,
 			XDSQueueDepth:     jConf.XDSQueueDepth,

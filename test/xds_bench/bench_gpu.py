@@ -490,6 +490,42 @@ def run_correctness(gpu: CudaGPU, meta_url: str, meta_lz4_url: str, service: str
                         bf.close()
                 record("cross_file_pread_device_batch", "reqs=64")
 
+                # 15. Bypass isolation & local bcache reuse on GPU 7:
+                #     - CPU read must land ONLY in bcache ("memory"), never polluting xds:<service>.
+                #     - Subsequent GPU pread_device promotes into xds:<service> and verifies data.
+                #     - GPU cold read of a fresh file must land ONLY in xds:<service>, never polluting bcache.
+                bp_cpu = "/corr/bypass_cpu.bin"
+                bp_cpu_data = deterministic_bytes(951, 4 << 20)
+                write_jfs_file(client, bp_cpu, bp_cpu_data)
+                client.warmup(bp_cpu, evict=True)
+                with client.open(bp_cpu, "rb", buffering=0) as f:
+                    assert f.read() == bp_cpu_data
+                chk_cpu = client.warmup(bp_cpu, check=True)
+                assert chk_cpu.get("Locations", {}).get(f"xds:{service}", 0) == 0, f"CPU read polluted xDS: {chk_cpu}"
+                assert chk_cpu.get("Locations", {}).get("memory", 0) == len(bp_cpu_data), f"CPU read missing in bcache: {chk_cpu}"
+                gpu.memset(vram_ptr, 0, len(bp_cpu_data))
+                with client.open(bp_cpu, "rb", buffering=0) as f:
+                    assert f.pread_device(dev_buf, length=len(bp_cpu_data), file_offset=0, buf_offset=0) == len(bp_cpu_data)
+                assert gpu.dtoh(vram_ptr, len(bp_cpu_data)) == bp_cpu_data
+                chk_after = client.warmup(bp_cpu, check=True)
+                assert chk_after.get("Locations", {}).get(f"xds:{service}", 0) == len(bp_cpu_data), f"not in xDS after GPU read: {chk_after}"
+
+                bp_gpu = "/corr/bypass_gpu.bin"
+                bp_gpu_data = deterministic_bytes(952, 4 << 20)
+                write_jfs_file(client, bp_gpu, bp_gpu_data)
+                client.warmup(bp_gpu, evict=True)
+                gpu.memset(vram_ptr, 0, len(bp_gpu_data))
+                with client.open(bp_gpu, "rb", buffering=0) as f:
+                    assert f.pread_device(dev_buf, length=len(bp_gpu_data), file_offset=0, buf_offset=0) == len(bp_gpu_data)
+                assert gpu.dtoh(vram_ptr, len(bp_gpu_data)) == bp_gpu_data
+                chk_gpu = client.warmup(bp_gpu, check=True)
+                assert chk_gpu.get("Locations", {}).get(f"xds:{service}", 0) == len(bp_gpu_data), f"GPU read missing in xDS: {chk_gpu}"
+                assert chk_gpu.get("Locations", {}).get("memory", 0) == 0, f"GPU cold read polluted bcache: {chk_gpu}"
+                client.warmup(bp_gpu, evict=True)
+                chk_ev = client.warmup(bp_gpu, check=True)
+                assert chk_ev.get("MissBytes", 0) == len(bp_gpu_data), f"evict left residual cache: {chk_ev}"
+                record("bypass_cpu_isolation_and_reuse", "cpu->memory only, gpu->xds only, reuse+evict verified")
+
                 # 10. 8-thread concurrent pread_device on a single shared File handle
                 conc_path = "/corr/conc.bin"
                 conc_data = deterministic_bytes(801, 32 << 20)
@@ -608,13 +644,15 @@ def run_correctness(gpu: CudaGPU, meta_url: str, meta_lz4_url: str, service: str
         lz4_cli.close(terminate=True)
 
     # 13. High-pressure concurrent eviction on GPU 7:
-    # With blob_size=64M, cache_size="32M" rounds up to 1 blob = 16 slots = 2 reserved + 14 data slots.
+    # With blob_size=64M, xds_cache_size="32M" rounds up to 1 blob = 16 slots = 2 reserved + 14 data slots.
+    # cache_size="0" also exercises zero-bcache + xDS bypass mode on GPU 7.
     # Working set is 128M = 32 x 4 MiB blocks (> 14 data slots), guaranteeing heavy eviction.
     evict_cli = juicefs.Client(
         name="jfs-xds-test",
         meta=meta_url,
         xds_service=service,
-        cache_size="32M",
+        cache_size="0",
+        xds_cache_size="32M",
         xds_rank=0,
         xds_world_size=1,
         xds_queue_depth=64,

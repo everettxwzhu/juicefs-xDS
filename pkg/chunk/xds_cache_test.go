@@ -243,12 +243,19 @@ func newTestXDSCachedStore(t *testing.T, compressAlgo string, blockSize int, blo
 	if err != nil {
 		t.Fatalf("CreateStorage: %v", err)
 	}
+	return newTestXDSCachedStoreWithStorage(t, storage, compressAlgo, blockSize, blobSize, blobCount, 64<<20)
+}
+
+func newTestXDSCachedStoreWithStorage(t *testing.T, storage object.ObjectStorage, compressAlgo string, blockSize int, blobSize uint64, blobCount int, bcacheSize uint64) (*cachedStore, *fakeXDSTransport) {
+	t.Helper()
 	conf := Config{
 		BlockSize:      blockSize,
 		Compress:       compressAlgo,
-		CacheSize:      blobSize * uint64(blobCount),
+		CacheDir:       "memory",
+		CacheSize:      bcacheSize,
+		XDSCacheSize:   blobSize * uint64(blobCount),
 		CacheFullBlock: true,
-		CacheEviction:  EvictionLRU,
+		CacheEviction:  Eviction2Random,
 		MaxUpload:      4,
 		MaxDownload:    8,
 		GetTimeout:     5 * time.Second,
@@ -258,11 +265,12 @@ func newTestXDSCachedStore(t *testing.T, compressAlgo string, blockSize int, blo
 	conf.SelfCheck("test-xds-uuid")
 	s := NewCachedStore(storage, conf, nil).(*cachedStore)
 	tr := newFakeXDSTransport(blobSize, 4096, blobCount)
-	xc, err := newXDSCacheWithTransport(tr, &conf, newCacheManagerMetrics(nil))
+	xc, err := newXDSCacheWithTransport(tr, &conf)
 	if err != nil {
 		t.Fatalf("newXDSCacheWithTransport: %v", err)
 	}
-	s.bcache = xc
+	xc.serviceName = "test_xds"
+	s.xds = xc
 	return s, tr
 }
 
@@ -537,16 +545,50 @@ func TestXDSPinSafetyUnderConcurrentEviction(t *testing.T) {
 	}
 }
 
-func TestXDSCPUReadFallbackViaCacheManager(t *testing.T) {
+type countingStorage struct {
+	object.ObjectStorage
+	getCalls atomic.Int64
+}
+
+func (s *countingStorage) Get(ctx context.Context, key string, off, limit int64, getters ...object.AttrGetter) (io.ReadCloser, error) {
+	s.getCalls.Add(1)
+	return s.ObjectStorage.Get(ctx, key, off, limit, getters...)
+}
+
+func TestXDSBypassIsolationAndWriteback(t *testing.T) {
+	// 1. SelfCheck must preserve disk cache + writeback alongside xDS bypass.
+	wbConf := Config{
+		BlockSize:      64 << 10,
+		CacheDir:       "/tmp/jfs-bypass-wb-check",
+		CacheSize:      64 << 20,
+		Writeback:      true,
+		XDSService:     "jfs_xds",
+		XDSCacheSize:   256 << 20,
+		MaxUpload:      4,
+		MaxDownload:    8,
+		BufferSize:     64 << 20,
+		CacheChecksum:  CsExtend,
+		CacheEviction:  Eviction2Random,
+		CacheFullBlock: true,
+	}
+	wbConf.SelfCheck("uuid-wb")
+	if !wbConf.Writeback {
+		t.Fatal("expected Writeback to remain enabled with disk CacheDir in xDS bypass mode")
+	}
+	if !wbConf.CacheEnabled() {
+		t.Fatal("expected CacheEnabled() == true when CacheSize > 0")
+	}
+
+	// 2. Regular CPU ReadAt/WriteAt stay in native bcache, never pollute xDS,
+	//    and remain unaffected even when the xDS session enters a faulted state.
 	const blockSize = 64 << 10
-	store, _ := newTestXDSCachedStore(t, "none", blockSize, 256<<10, 2)
+	store, tr := newTestXDSCachedStore(t, "none", blockSize, 256<<10, 2)
 	defer store.Close()
 
 	payload := make([]byte, 2*blockSize)
 	rand.New(rand.NewSource(123)).Read(payload)
 	writeTestSlice(t, store, 600, payload)
 
-	// Regular CPU ReadAt populates and subsequently hits xdsCache via CacheManager.load().
 	r := store.NewReader(600, len(payload))
 	for pass := 0; pass < 2; pass++ {
 		p := NewOffPage(len(payload))
@@ -556,6 +598,205 @@ func TestXDSCPUReadFallbackViaCacheManager(t *testing.T) {
 			t.Fatalf("pass %d CPU ReadAt failed: n=%d err=%v", pass, n, err)
 		}
 		p.Release()
+	}
+
+	if xBlocks, xBytes := store.xds.stats(); xBlocks != 0 || xBytes != 0 {
+		t.Fatalf("CPU reads polluted xDS bypass cache: blocks=%d bytes=%d", xBlocks, xBytes)
+	}
+	var locs []string
+	_ = store.CheckCache(600, uint32(len(payload)), nil, func(ok bool, loc string, size int) {
+		if ok {
+			locs = append(locs, loc)
+		}
+	})
+	if len(locs) != 2 || locs[0] != "memory" || locs[1] != "memory" {
+		t.Fatalf("expected CPU-read blocks only in bcache memory, got %v", locs)
+	}
+
+	// Fault xDS transport: CPU reads & writes must keep succeeding unaffected.
+	tr.triggerFault(xdsclient.ErrTimeout)
+	payload2 := bytes.Repeat([]byte{0x5C}, blockSize)
+	writeTestSlice(t, store, 601, payload2)
+	p := NewOffPage(blockSize)
+	n, err := store.NewReader(601, blockSize).ReadAt(context.Background(), p, 0)
+	if err != nil || n != blockSize || !bytes.Equal(p.Data, payload2) {
+		p.Release()
+		t.Fatalf("CPU ReadAt failed after xDS fault: n=%d err=%v", n, err)
+	}
+	p.Release()
+}
+
+func TestXDSBypassReusesLocalBCacheOnColdMiss(t *testing.T) {
+	const blockSize = 64 << 10
+	base, err := object.CreateStorage("mem", "", "", "", "")
+	if err != nil {
+		t.Fatalf("CreateStorage: %v", err)
+	}
+	cs := &countingStorage{ObjectStorage: base}
+	store, tr := newTestXDSCachedStoreWithStorage(t, cs, "none", blockSize, 256<<10, 4, 64<<20)
+	defer store.Close()
+
+	// Slice 610: CPU reads first (populates bcache), then GPU cold read must reuse bcache with 0 storage GETs.
+	dataA := make([]byte, 2*blockSize)
+	rand.New(rand.NewSource(610)).Read(dataA)
+	writeTestSlice(t, store, 610, dataA)
+
+	p := NewOffPage(len(dataA))
+	if n, err := store.NewReader(610, len(dataA)).ReadAt(context.Background(), p, 0); err != nil || n != len(dataA) {
+		p.Release()
+		t.Fatalf("CPU ReadAt 610: n=%d err=%v", n, err)
+	}
+	p.Release()
+	if got := cs.getCalls.Load(); got != 2 {
+		t.Fatalf("expected 2 storage GETs for CPU read, got %d", got)
+	}
+	if xBlocks, _ := store.xds.stats(); xBlocks != 0 {
+		t.Fatalf("expected 0 xDS blocks before device read, got %d", xBlocks)
+	}
+
+	vram, devPtr := tr.allocVRAM(len(dataA))
+	devBuf, err := store.RegisterDeviceBuffer(devPtr, uint64(len(vram)))
+	if err != nil {
+		t.Fatalf("RegisterDeviceBuffer: %v", err)
+	}
+	defer store.UnregisterDeviceBuffer(devBuf)
+
+	if err := store.ReadDeviceBatch(context.Background(), []DeviceReadReq{{
+		SliceID: 610, SliceLen: len(dataA), SliceOff: 0, Len: len(dataA), Dst: devBuf, DstOff: 0,
+	}}); err != nil {
+		t.Fatalf("GPU ReadDeviceBatch 610: %v", err)
+	}
+	if !bytes.Equal(vram, dataA) {
+		t.Fatal("GPU read 610 data mismatch")
+	}
+	if got := cs.getCalls.Load(); got != 2 {
+		t.Fatalf("expected GPU cold miss to reuse local bcache with 0 extra storage GETs, total GETs=%d", got)
+	}
+	if xBlocks, _ := store.xds.stats(); xBlocks != 2 {
+		t.Fatalf("expected 2 blocks populated in xDS, got %d", xBlocks)
+	}
+
+	// Slice 611: GPU cold read without CPU read must stream from storage into xDS WITHOUT polluting bcache.
+	dataB := make([]byte, 2*blockSize)
+	rand.New(rand.NewSource(611)).Read(dataB)
+	writeTestSlice(t, store, 611, dataB)
+	clear(vram)
+	if err := store.ReadDeviceBatch(context.Background(), []DeviceReadReq{{
+		SliceID: 611, SliceLen: len(dataB), SliceOff: 0, Len: len(dataB), Dst: devBuf, DstOff: 0,
+	}}); err != nil {
+		t.Fatalf("GPU ReadDeviceBatch 611: %v", err)
+	}
+	if !bytes.Equal(vram, dataB) {
+		t.Fatal("GPU read 611 data mismatch")
+	}
+	s611 := sliceForRead(611, len(dataB), store)
+	for i := 0; i < 2; i++ {
+		if _, inBC := store.bcache.exist(s611.key(i)); inBC {
+			t.Fatalf("GPU cold read polluted native bcache with block %d", i)
+		}
+		if loc, inXDS := store.xds.exist(s611.key(i)); !inXDS || loc != "xds:test_xds" {
+			t.Fatalf("expected block %d in xds:test_xds, got ok=%v loc=%q", i, inXDS, loc)
+		}
+	}
+}
+
+func TestXDSBypassRemoveAndEvictBothCaches(t *testing.T) {
+	const blockSize = 64 << 10
+	store, tr := newTestXDSCachedStore(t, "none", blockSize, 256<<10, 4)
+	defer store.Close()
+
+	data := bytes.Repeat([]byte{0x7E}, blockSize)
+	writeTestSlice(t, store, 620, data)
+	writeTestSlice(t, store, 621, data)
+
+	_, devPtr := tr.allocVRAM(blockSize)
+	devBuf, err := store.RegisterDeviceBuffer(devPtr, blockSize)
+	if err != nil {
+		t.Fatalf("RegisterDeviceBuffer: %v", err)
+	}
+	defer store.UnregisterDeviceBuffer(devBuf)
+
+	populateBoth := func(id uint64) string {
+		p := NewOffPage(blockSize)
+		if _, err := store.NewReader(id, blockSize).ReadAt(context.Background(), p, 0); err != nil {
+			p.Release()
+			t.Fatalf("CPU read %d: %v", id, err)
+		}
+		p.Release()
+		if err := store.ReadDeviceBatch(context.Background(), []DeviceReadReq{{
+			SliceID: id, SliceLen: blockSize, SliceOff: 0, Len: blockSize, Dst: devBuf, DstOff: 0,
+		}}); err != nil {
+			t.Fatalf("GPU read %d: %v", id, err)
+		}
+		k := sliceForRead(id, blockSize, store).key(0)
+		if _, ok := store.bcache.exist(k); !ok {
+			t.Fatalf("expected %s in bcache", k)
+		}
+		if _, ok := store.xds.exist(k); !ok {
+			t.Fatalf("expected %s in xds", k)
+		}
+		return k
+	}
+
+	k620 := populateBoth(620)
+	_ = store.EvictCache(620, blockSize, nil)
+	if _, ok := store.bcache.exist(k620); ok {
+		t.Fatal("EvictCache did not remove block from bcache")
+	}
+	if _, ok := store.xds.exist(k620); ok {
+		t.Fatal("EvictCache did not remove block from xds")
+	}
+
+	k621 := populateBoth(621)
+	if err := store.Remove(621, blockSize); err != nil {
+		t.Fatalf("Remove 621: %v", err)
+	}
+	if _, ok := store.bcache.exist(k621); ok {
+		t.Fatal("Remove did not remove block from bcache")
+	}
+	if _, ok := store.xds.exist(k621); ok {
+		t.Fatal("Remove did not remove block from xds")
+	}
+}
+
+func TestXDSBypassZeroBCacheSizeStillEnablesXDS(t *testing.T) {
+	const blockSize = 64 << 10
+	base, err := object.CreateStorage("mem", "", "", "", "")
+	if err != nil {
+		t.Fatalf("CreateStorage: %v", err)
+	}
+	cs := &countingStorage{ObjectStorage: base}
+	store, tr := newTestXDSCachedStoreWithStorage(t, cs, "none", blockSize, 256<<10, 2, 0)
+	defer store.Close()
+
+	if store.conf.CacheEnabled() {
+		t.Fatal("expected CacheEnabled() == false when CacheSize == 0")
+	}
+
+	data := bytes.Repeat([]byte{0x39}, blockSize)
+	writeTestSlice(t, store, 630, data)
+
+	vram, devPtr := tr.allocVRAM(blockSize)
+	devBuf, err := store.RegisterDeviceBuffer(devPtr, blockSize)
+	if err != nil {
+		t.Fatalf("RegisterDeviceBuffer: %v", err)
+	}
+	defer store.UnregisterDeviceBuffer(devBuf)
+
+	// Cold then warm GPU read must still hit xDS with only 1 storage GET.
+	for pass := 0; pass < 2; pass++ {
+		clear(vram)
+		if err := store.ReadDeviceBatch(context.Background(), []DeviceReadReq{{
+			SliceID: 630, SliceLen: blockSize, SliceOff: 0, Len: blockSize, Dst: devBuf, DstOff: 0,
+		}}); err != nil {
+			t.Fatalf("pass %d ReadDeviceBatch: %v", pass, err)
+		}
+		if !bytes.Equal(vram, data) {
+			t.Fatalf("pass %d data mismatch", pass)
+		}
+	}
+	if got := cs.getCalls.Load(); got != 1 {
+		t.Fatalf("expected 1 storage GET across cold+warm GPU reads, got %d", got)
 	}
 }
 
@@ -625,9 +866,11 @@ func TestXDSDownloadTimeoutDoesNotCorruptReusedCPUBuffer(t *testing.T) {
 			conf := Config{
 				BlockSize:      blockSize,
 				Compress:       algo,
-				CacheSize:      256 << 10,
+				CacheDir:       "memory",
+				CacheSize:      0,
+				XDSCacheSize:   256 << 10,
 				CacheFullBlock: true,
-				CacheEviction:  EvictionLRU,
+				CacheEviction:  Eviction2Random,
 				MaxUpload:      2,
 				MaxDownload:    2,
 				GetTimeout:     25 * time.Millisecond,
@@ -637,11 +880,11 @@ func TestXDSDownloadTimeoutDoesNotCorruptReusedCPUBuffer(t *testing.T) {
 			conf.SelfCheck("test-p1-1")
 			store := NewCachedStore(bs, conf, nil).(*cachedStore)
 			tr := newFakeXDSTransport(256<<10, 4096, 2)
-			xc, err := newXDSCacheWithTransport(tr, &conf, newCacheManagerMetrics(nil))
+			xc, err := newXDSCacheWithTransport(tr, &conf)
 			if err != nil {
 				t.Fatalf("newXDSCacheWithTransport: %v", err)
 			}
-			store.bcache = xc
+			store.xds = xc
 			defer store.Close()
 
 			br := &blockingReader{
@@ -708,9 +951,11 @@ func TestXDSCPUHitAndConcurrentMissNoDeadlock(t *testing.T) {
 	conf := Config{
 		BlockSize:      blockSize,
 		Compress:       "none",
-		CacheSize:      192 << 10,
+		CacheDir:       "memory",
+		CacheSize:      64 << 20,
+		XDSCacheSize:   192 << 10,
 		CacheFullBlock: true,
-		CacheEviction:  EvictionLRU,
+		CacheEviction:  Eviction2Random,
 		MaxUpload:      4,
 		MaxDownload:    2,
 		GetTimeout:     5 * time.Second,
@@ -720,11 +965,11 @@ func TestXDSCPUHitAndConcurrentMissNoDeadlock(t *testing.T) {
 	conf.SelfCheck("test-p1-2")
 	store := NewCachedStore(storage, conf, nil).(*cachedStore)
 	tr := newFakeXDSTransport(192<<10, 4096, 1)
-	xc, err := newXDSCacheWithTransport(tr, &conf, newCacheManagerMetrics(nil))
+	xc, err := newXDSCacheWithTransport(tr, &conf)
 	if err != nil {
 		t.Fatalf("newXDSCacheWithTransport: %v", err)
 	}
-	store.bcache = xc
+	store.xds = xc
 	defer store.Close()
 
 	data0 := bytes.Repeat([]byte{0x11}, blockSize)
@@ -739,11 +984,11 @@ func TestXDSCPUHitAndConcurrentMissNoDeadlock(t *testing.T) {
 		t.Fatalf("FillCache 800: %v", err)
 	}
 
-	// Step 1: CPU hit opens and pins the only data slot.
+	// Step 1: Unaligned CPU-staging reader pins the only data slot.
 	key0 := sliceForRead(800, blockSize, store).key(0)
-	rc, err := xc.load(key0)
-	if err != nil {
-		t.Fatalf("xc.load(%s): %v", key0, err)
+	pinned0 := xc.pin(key0)
+	if pinned0 == nil {
+		t.Fatalf("xc.pin(%s) returned nil", key0)
 	}
 
 	// Step 2: Launch 2 concurrent misses (equal to cpuPoolCap) while slot 0 is pinned.
@@ -784,14 +1029,16 @@ func TestXDSCPUHitAndConcurrentMissNoDeadlock(t *testing.T) {
 		t.Fatalf("expected context.DeadlineExceeded on pinned slot wait, got %v", cerr)
 	}
 
-	// Step 4: CPU hit MUST still be able to acquire a CPU buffer and complete ReadAt() without deadlock!
+	// Step 4: Pinned slot reader MUST still acquire a CPU buffer and complete readEntryCPU without deadlock!
 	readDone := make(chan error, 1)
 	go func() {
 		buf := make([]byte, blockSize)
-		n, rerr := rc.ReadAt(buf, 0)
-		_ = rc.Close()
-		if rerr != nil || n != blockSize || !bytes.Equal(buf, data0) {
-			readDone <- errors.New("cpu hit read mismatch or error")
+		q, rerr := xc.readEntryCPU(context.Background(), pinned0, 0, buf)
+		if !q {
+			xc.unpin(pinned0)
+		}
+		if rerr != nil || !bytes.Equal(buf, data0) {
+			readDone <- errors.New("pinned readEntryCPU mismatch or error")
 			return
 		}
 		readDone <- nil
@@ -800,11 +1047,11 @@ func TestXDSCPUHitAndConcurrentMissNoDeadlock(t *testing.T) {
 	select {
 	case err := <-readDone:
 		if err != nil {
-			t.Fatalf("CPU hit ReadAt failed: %v", err)
+			t.Fatalf("pinned readEntryCPU failed: %v", err)
 		}
 	case <-time.After(2 * time.Second):
-		_ = rc.Close()
-		t.Fatal("DEADLOCK: CPU hit blocked waiting for CPU buffer held by misses")
+		xc.unpin(pinned0)
+		t.Fatal("DEADLOCK: pinned reader blocked waiting for CPU buffer held by misses")
 	}
 
 	// Both concurrent misses must now complete cleanly.
@@ -991,9 +1238,11 @@ func TestXDSFaultWakesBlockedSlotAndCPUBufWaiters(t *testing.T) {
 		conf := Config{
 			BlockSize:      blockSize,
 			Compress:       "none",
-			CacheSize:      192 << 10, // 3 slots = 2 reserved + 1 data slot
+			CacheDir:       "memory",
+			CacheSize:      0,
+			XDSCacheSize:   192 << 10, // 3 slots = 2 reserved + 1 data slot
 			CacheFullBlock: true,
-			CacheEviction:  EvictionLRU,
+			CacheEviction:  Eviction2Random,
 			MaxUpload:      4,
 			MaxDownload:    2, // cpuPoolCap = 2
 			GetTimeout:     5 * time.Second,
@@ -1003,11 +1252,11 @@ func TestXDSFaultWakesBlockedSlotAndCPUBufWaiters(t *testing.T) {
 		conf.SelfCheck("test-p1-2-fault")
 		s := NewCachedStore(storage, conf, nil).(*cachedStore)
 		tr := newFakeXDSTransport(192<<10, 4096, 1)
-		xc, err := newXDSCacheWithTransport(tr, &conf, newCacheManagerMetrics(nil))
+		xc, err := newXDSCacheWithTransport(tr, &conf)
 		if err != nil {
 			t.Fatalf("newXDSCacheWithTransport: %v", err)
 		}
-		s.bcache = xc
+		s.xds = xc
 		return s, tr, xc
 	}
 

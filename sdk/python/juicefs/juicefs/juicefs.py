@@ -262,14 +262,14 @@ class Client(object):
     """A JuiceFS client."""
     def __init__(self, name, meta, *, bucket="", storage_class="", read_only=False, no_session=False, no_bgjob=True,
                  open_cache="0", backup_meta="3600", backup_skip_trash=False, heartbeat="12", session_timeout="0",
-                 cache_dir="memory", cache_size=None, free_space_ratio="0.1", cache_partial_only=False,
+                 cache_dir="memory", cache_size="100M", free_space_ratio="0.1", cache_partial_only=False,
                  verify_cache_checksum="extend", cache_eviction="2-random", cache_scan_interval="3600", cache_expire="0",
                  writeback=False, buffer_size="300M", prefetch=1, max_readahead="0", upload_limit="0",
                  download_limit="0", max_uploads=20, max_deletes=10, skip_dir_nlink=20, skip_dir_mtime="100ms",
                  io_retries=10, get_timeout="5", put_timeout="60", fast_resolve=False, attr_cache="1s",
                  entry_cache="0s", dir_entry_cache="1s", debug=False, no_usage_report=False, access_log="",
                  push_gateway="", push_interval="10", push_auth="", push_labels="", push_graphite="", push_remote_write="",
-                 push_remote_write_auth="", xds_service="", xds_rank=0, xds_world_size=1, xds_queue_depth=64):
+                 push_remote_write_auth="", xds_service="", xds_cache_size="0", xds_rank=0, xds_world_size=1, xds_queue_depth=64):
         self.lib = JuiceFSLib()
         kwargs = {}
         kwargs["meta"] = meta
@@ -283,9 +283,6 @@ class Client(object):
         kwargs["backupSkipTrash"] = backup_skip_trash
         kwargs["heartbeat"] = heartbeat
         kwargs["sessionTimeout"] = session_timeout
-        if cache_size is None:
-            # Default to full xDS service capacity when xDS is enabled; keep legacy 100M otherwise.
-            cache_size = "0" if xds_service else "100M"
         kwargs["cacheDir"] = cache_dir
         kwargs["cacheSize"] = cache_size
         kwargs["freeSpace"] = free_space_ratio
@@ -323,6 +320,7 @@ class Client(object):
         kwargs["pushRemoteWrite"] = push_remote_write
         kwargs["pushRemoteWriteAuth"] = push_remote_write_auth
         kwargs["xdsService"] = xds_service
+        kwargs["xdsCacheSize"] = xds_cache_size
         kwargs["xdsRank"] = int(xds_rank)
         kwargs["xdsWorldSize"] = int(xds_world_size)
         kwargs["xdsQueueDepth"] = int(xds_queue_depth)

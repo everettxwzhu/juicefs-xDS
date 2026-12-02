@@ -31,8 +31,7 @@ import (
 )
 
 func (store *cachedStore) xdsCache() *xdsCache {
-	xc, _ := store.bcache.(*xdsCache)
-	return xc
+	return store.xds
 }
 
 func (store *cachedStore) RegisterDeviceBuffer(devPtr uintptr, size uint64) (*DeviceBuffer, error) {
@@ -458,12 +457,49 @@ func appendCoalescedReadOp(ops []xdsclient.IOOp, slotSize uint64, blobHandle uin
 	})
 }
 
-// populateXDSBlock downloads a missing block from ObjectStorage directly into an xDS hugepage
-// CPU buffer, decompresses if needed, stores it in xdsCache, and returns the pinned entry.
+type errLocalBCacheRead struct{ err error }
+
+func (e errLocalBCacheRead) Error() string { return e.err.Error() }
+func (e errLocalBCacheRead) Unwrap() error { return e.err }
+
+// populateXDSBlock loads a missing block into xdsCache and returns the pinned entry.
+// In bypass mode, it opportunistically reuses JuiceFS's local bcache if the block is already
+// cached there (avoiding redundant ObjectStorage fetches on hybrid CPU->GPU reads); otherwise it
+// streams from ObjectStorage directly into an xDS hugepage buffer without polluting bcache.
 // Acquires currentDownload BEFORE populateAndPin (global rank 1 -> 2 -> 4).
 func (store *cachedStore) populateXDSBlock(ctx context.Context, xc *xdsCache, key string, blockLen int) (*xdsEntry, error) {
 	if e := xc.pin(key); e != nil {
 		return e, nil
+	}
+	if store.conf.CacheEnabled() {
+		if r, err := store.bcache.load(key); err == nil {
+			e, popErr := xc.populateAndPin(ctx, key, blockLen, func(_ context.Context, cbuf *xdsCPUBuf) error {
+				n, rerr := r.ReadAt(cbuf.buf.Data[:blockLen], 0)
+				if !store.conf.OSCache {
+					dropOSCache(r)
+				}
+				if rerr == io.EOF && n == blockLen {
+					return nil
+				}
+				if rerr != nil {
+					return errLocalBCacheRead{rerr}
+				}
+				if n < blockLen {
+					return errLocalBCacheRead{io.ErrUnexpectedEOF}
+				}
+				return nil
+			})
+			_ = r.Close()
+			if popErr == nil {
+				return e, nil
+			}
+			var localErr errLocalBCacheRead
+			if !errors.As(popErr, &localErr) {
+				return nil, popErr
+			}
+			logger.Warnf("xds bypass local bcache load %s failed (%v), falling back to object storage", key, localErr.err)
+			store.bcache.remove(key, false)
+		}
 	}
 	select {
 	case store.currentDownload <- struct{}{}:
@@ -555,7 +591,7 @@ func (store *cachedStore) execUnalignedSegs(ctx context.Context, xc *xdsCache, s
 		if seg.isRMW {
 			buf := make([]byte, req.Len)
 			if req.SliceID != 0 {
-				if err := store.readSliceToBuf(ctx, req.SliceID, req.SliceLen, req.SliceOff, buf); err != nil {
+				if err := store.readSliceToBuf(ctx, xc, req.SliceID, req.SliceLen, req.SliceOff, buf); err != nil {
 					return err
 				}
 			}
@@ -572,7 +608,7 @@ func (store *cachedStore) execUnalignedSegs(ctx context.Context, xc *xdsCache, s
 			n := min(req.Len-off, chunkMax)
 			if req.SliceID == 0 {
 				clear(buf[:n])
-			} else if err := store.readSliceToBuf(ctx, req.SliceID, req.SliceLen, req.SliceOff+off, buf[:n]); err != nil {
+			} else if err := store.readSliceToBuf(ctx, xc, req.SliceID, req.SliceLen, req.SliceOff+off, buf[:n]); err != nil {
 				return err
 			}
 			if err := xc.writeDeviceAlignedViaStaging(ctx, req.Dst, req.DstOff+uint64(off), buf[:n]); err != nil {
@@ -584,22 +620,41 @@ func (store *cachedStore) execUnalignedSegs(ctx context.Context, xc *xdsCache, s
 	return nil
 }
 
-func (store *cachedStore) readSliceToBuf(ctx context.Context, sliceID uint64, sliceLen, sliceOff int, dst []byte) error {
-	page := NewPage(dst)
-	defer page.Release()
-	reader := store.NewReader(sliceID, sliceLen)
+func (store *cachedStore) readSliceToBuf(ctx context.Context, xc *xdsCache, sliceID uint64, sliceLen, sliceOff int, dst []byte) error {
+	s := sliceForRead(sliceID, sliceLen, store)
 	got := 0
 	for got < len(dst) {
-		p := page.Slice(got, len(dst)-got)
-		n, err := reader.ReadAt(ctx, p, sliceOff+got)
-		p.Release()
+		off := sliceOff + got
+		if off >= sliceLen {
+			return io.ErrUnexpectedEOF
+		}
+		indx := s.index(off)
+		boff := off % store.conf.BlockSize
+		bsize := s.blockSize(indx)
+		take := min(len(dst)-got, bsize-boff)
+		key := s.key(indx)
+
+		e := xc.pin(key)
+		if e != nil {
+			store.cacheHits.Add(1)
+			store.cacheHitBytes.Add(float64(take))
+		} else {
+			store.cacheMiss.Add(1)
+			store.cacheMissBytes.Add(float64(take))
+			var err error
+			e, err = store.populateXDSBlock(ctx, xc, key, bsize)
+			if err != nil {
+				return err
+			}
+		}
+		quarantined, err := xc.readEntryCPU(ctx, e, boff, dst[got:got+take])
+		if !quarantined {
+			xc.unpin(e)
+		}
 		if err != nil {
 			return err
 		}
-		if n == 0 {
-			return io.ErrUnexpectedEOF
-		}
-		got += n
+		got += take
 	}
 	return nil
 }
