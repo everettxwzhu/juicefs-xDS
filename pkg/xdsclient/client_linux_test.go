@@ -476,3 +476,85 @@ func TestDispatcherCloseBoundedWhenNativeCloseHangs(t *testing.T) {
 		t.Fatalf("expected hung native close to mark faulted and keep quarantine active")
 	}
 }
+
+func TestDispatcherUnregisterBypassesUnrelatedInflight(t *testing.T) {
+	var (
+		mu          sync.Mutex
+		nextID      uint64
+		inflightID  uint64
+		inflightSz  uint64
+		submittedCh = make(chan struct{}, 1)
+		releaseCh   = make(chan struct{})
+		released    atomic.Bool
+	)
+	pump := func(submitOps []testPumpOp, results []testPumpResult, waitUs uint32) int {
+		mu.Lock()
+		for i := range submitOps {
+			nextID++
+			submitOps[i].SubmitRC = 0
+			submitOps[i].RequestID = nextID
+			inflightID = nextID
+			inflightSz = submitOps[i].Size
+			select {
+			case submittedCh <- struct{}{}:
+			default:
+			}
+		}
+		if released.Load() && inflightID != 0 {
+			results[0] = testPumpResult{
+				RequestID:      inflightID,
+				Status:         0,
+				CompletedBytes: inflightSz,
+			}
+			inflightID = 0
+			mu.Unlock()
+			return 1
+		}
+		mu.Unlock()
+		if waitUs > 0 {
+			select {
+			case <-releaseCh:
+			case <-time.After(time.Duration(waitUs) * time.Microsecond):
+			}
+		}
+		return 0
+	}
+
+	c := newTestDispatcherClient(4, pump)
+	defer c.Close()
+
+	longDone := make(chan error, 1)
+	go func() {
+		longDone <- c.ExecOps([]IOOp{{Kind: OpRead, BlobHandle: 1, BufferRef: 1, Size: 4096}}, 5*time.Second)
+	}()
+	<-submittedCh
+
+	// Unregistering unrelated bufRef=2 must execute immediately without waiting for bufRef=1.
+	t0 := time.Now()
+	if err := c.execControlForBufTest(2, func() error { return nil }); err != nil {
+		t.Fatalf("unrelated unregister failed: %v", err)
+	}
+	if d := time.Since(t0); d > 40*time.Millisecond {
+		t.Fatalf("unrelated bufRef=2 unregister stalled behind bufRef=1: %v", d)
+	}
+
+	// Unregistering in-flight bufRef=1 MUST wait until bufRef=1 completes.
+	sameUnregDone := make(chan error, 1)
+	go func() {
+		sameUnregDone <- c.execControlForBufTest(1, func() error { return nil })
+	}()
+	select {
+	case err := <-sameUnregDone:
+		t.Fatalf("in-flight bufRef=1 unregistered prematurely: err=%v", err)
+	case <-time.After(25 * time.Millisecond):
+	}
+
+	released.Store(true)
+	close(releaseCh)
+	if err := <-longDone; err != nil {
+		t.Fatalf("long op failed: %v", err)
+	}
+	if err := <-sameUnregDone; err != nil {
+		t.Fatalf("bufRef=1 unregister after completion failed: %v", err)
+	}
+}

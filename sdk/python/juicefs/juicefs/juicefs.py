@@ -38,7 +38,8 @@ XATTR_REPLACE = 2
 
 def check_error(r, fn, args):
     if fn.__name__ == "jfs_init" and r == 0:
-        name = args[0].decode()
+        raw_name = args[2] if len(args) > 2 else (args[0] if args else b'')
+        name = raw_name.decode() if isinstance(raw_name, (bytes, bytearray)) else str(raw_name)
         e = OSError(f'JuiceFS initialized failed for {name}')
         e.errno = 1
         raise e
@@ -681,6 +682,17 @@ class Client(object):
         self._dev_bufs.add(buf)
         return buf
 
+    def _find_registered_device_buffer(self, ptr, nbytes):
+        """Return (DeviceBuffer, rel_offset) if [ptr, ptr+nbytes) lies inside an open registration."""
+        bufs = getattr(self, '_dev_bufs', None)
+        if not bufs:
+            return None
+        end = ptr + nbytes
+        for buf in list(bufs):
+            if not buf.closed and buf.ptr <= ptr and end <= buf.ptr + buf.size:
+                return buf, ptr - buf.ptr
+        return None
+
     def pread_device_batch(self, reqs):
         """Execute a batch of (file_obj, file_offset, dev_buf, buf_offset, length) device reads.
 
@@ -1008,11 +1020,26 @@ class _File(object):
         return valid, leading_pad, n
 
     def read_to_tensor(self, tensor, file_offset=0, length=None, buf_offset=0):
-        """Register a tensor-like device memory object, read into it via xDS, and unregister."""
+        """Read directly into a tensor-like device memory object via xDS.
+
+        If the tensor's memory range already lies within an open registered DeviceBuffer on this
+        Client (e.g. a pre-registered arena/slab), that registration is reused with zero control-plane
+        overhead; otherwise the tensor is registered for the duration of the read and unregistered.
+        """
         if self._client is None:
             raise RuntimeError('file is not associated with a Client')
+        ptr, nbytes = _extract_device_memory(tensor)
+        if buf_offset < 0 or buf_offset > nbytes:
+            raise ValueError('buf_offset out of range for device buffer')
+        req_len = (nbytes - buf_offset) if length is None else length
+        if req_len < 0 or buf_offset + req_len > nbytes:
+            raise ValueError('length out of range for device buffer')
+        hit = self._client._find_registered_device_buffer(ptr, nbytes)
+        if hit is not None:
+            dev_buf, base_off = hit
+            return self.pread_device(dev_buf, length=req_len, file_offset=file_offset, buf_offset=base_off + buf_offset)
         with self._client.register_device_buffer(tensor) as dev_buf:
-            return self.pread_device(dev_buf, length=length, file_offset=file_offset, buf_offset=buf_offset)
+            return self.pread_device(dev_buf, length=req_len, file_offset=file_offset, buf_offset=buf_offset)
 
 class File(object):
     """A JuiceFS file."""
@@ -1107,11 +1134,14 @@ class File(object):
         )
 
     def read_to_tensor(self, tensor, file_offset=0, length=None, buf_offset=0):
-        """Register a tensor-like device memory object, read into it via xDS, and unregister."""
-        if self._client is None:
-            raise RuntimeError('file is not associated with a Client')
-        with self._client.register_device_buffer(tensor) as dev_buf:
-            return self.pread_device(dev_buf, length=length, file_offset=file_offset, buf_offset=buf_offset)
+        """Read directly into a tensor-like device memory object via xDS.
+
+        Reuses an open registered DeviceBuffer covering tensor if present; otherwise registers
+        tensor for the duration of the read and unregisters on return.
+        """
+        if self._file.writable() and self.raw_io is not self._file:
+            self.io.flush()
+        return self._file.read_to_tensor(tensor, file_offset=file_offset, length=length, buf_offset=buf_offset)
 
 
 def test():

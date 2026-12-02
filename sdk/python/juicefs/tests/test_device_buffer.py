@@ -278,6 +278,56 @@ class TestDeviceBufferSDK(unittest.TestCase):
         finally:
             buf.close()
 
+    def test_read_to_tensor_reuses_open_registered_slab(self):
+        reads = []
+
+        class TrackingLib(FakeLib):
+            def __init__(self):
+                super().__init__()
+                self.reg_calls = 0
+                self.unreg_calls = 0
+
+            def jfs_register_device_buffer(self, tid, h, ptr, size):
+                self.reg_calls += 1
+                return super().jfs_register_device_buffer(tid, h, ptr, size)
+
+            def jfs_unregister_device_buffer(self, tid, h, handle):
+                self.unreg_calls += 1
+                return super().jfs_unregister_device_buffer(tid, h, handle)
+
+            def jfs_pread_device(self, tid, fd, handle, buf_off, length, file_off):
+                reads.append((handle.value, buf_off.value, length.value, file_off.value))
+                return length.value
+
+        tlib = TrackingLib()
+        cli = FakeClient(tlib, 505)
+        f = jfs.File(tlib, 8, "/weights.bin", "rb", jfs.MODE_READ, 65536, 0, client=cli)
+
+        # Pre-register a 64 KiB slab at 0x2000000
+        with cli.register_device_buffer(0x2000000, 65536) as slab:
+            self.assertEqual((tlib.reg_calls, tlib.unreg_calls), (1, 0))
+            sub_tensor = DummyTensor(0x2000000 + 8192, 16384)
+            n = f.read_to_tensor(sub_tensor, file_offset=4096)
+            self.assertEqual(n, 16384)
+            # Reused open slab: ZERO extra register/unregister calls and exact relative offset!
+            self.assertEqual((tlib.reg_calls, tlib.unreg_calls), (1, 0))
+            self.assertEqual(reads[-1], (slab.handle, 8192, 16384, 4096))
+
+            # Tensor outside the slab falls back to temporary register + unregister
+            ext_tensor = DummyTensor(0x3000000, 4096)
+            n2 = f.read_to_tensor(ext_tensor, file_offset=0)
+            self.assertEqual(n2, 4096)
+            self.assertEqual((tlib.reg_calls, tlib.unreg_calls), (2, 1))
+        self.assertEqual((tlib.reg_calls, tlib.unreg_calls), (2, 2))
+
+    def test_check_error_jfs_init_int_first_arg(self):
+        def jfs_init(*args):
+            return 0
+
+        with self.assertRaises(OSError) as ctx:
+            jfs.check_error(0, jfs_init, (0, 0, b"myvol"))
+        self.assertIn("myvol", str(ctx.exception))
+
 
 if __name__ == "__main__":
     unittest.main()

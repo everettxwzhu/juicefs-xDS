@@ -54,6 +54,8 @@ type fakeXDSTransport struct {
 	faultOnce    sync.Once
 	leakedDMA    atomic.Bool
 	failNextExec bool
+	allocErr     error
+	recordedOps  []xdsclient.IOOp
 }
 
 func newFakeXDSTransport(blobSize, ioUnit uint64, blobCount int) *fakeXDSTransport {
@@ -131,6 +133,9 @@ func (f *fakeXDSTransport) UnregisterDeviceBuffer(bufRef uint64) error {
 func (f *fakeXDSTransport) AllocCPUBuffer(size uint64) (*xdsclient.CPUBuffer, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.allocErr != nil {
+		return nil, f.allocErr
+	}
 	ref := f.nextBufRef
 	f.nextBufRef++
 	data := make([]byte, size)
@@ -186,6 +191,13 @@ func (f *fakeXDSTransport) ExecOps(ops []xdsclient.IOOp, timeout time.Duration) 
 	}
 	if f.faultErr != nil {
 		return f.faultErr
+	}
+	for _, op := range ops {
+		cp := op
+		if len(op.Slices) > 0 {
+			cp.Slices = append([]xdsclient.BufferSlice(nil), op.Slices...)
+		}
+		f.recordedOps = append(f.recordedOps, cp)
 	}
 	u := f.meta.IOUnitSize
 	for _, op := range ops {
@@ -1557,5 +1569,250 @@ func TestXDSUnalignedMultiSlotWaveBatchedStaging(t *testing.T) {
 	}
 	if vram[256*1024+512] != 0xE3 || vram[256*1024+513+77777] != 0xE3 {
 		t.Fatal("scattered RMW corrupted sentinel byte")
+	}
+}
+
+func TestXDSSparseStripingAndUnsortedOpReadVCoalescing(t *testing.T) {
+	const (
+		blockSize = 256 << 10
+		ioUnit    = 4 << 10
+	)
+	store, tr := newTestXDSCachedStore(t, "none", blockSize, 1<<20, 4)
+	defer store.Close()
+
+	payload := make([]byte, blockSize)
+	for i := range payload {
+		payload[i] = byte((i*29 + i/4096) ^ 0x4C)
+	}
+	writeTestSlice(t, store, 2001, payload)
+
+	vram, devPtr := tr.allocVRAM(512 << 10)
+	for i := range vram {
+		vram[i] = 0xAA
+	}
+	devBuf, err := store.RegisterDeviceBuffer(devPtr, uint64(len(vram)))
+	if err != nil {
+		t.Fatalf("RegisterDeviceBuffer: %v", err)
+	}
+	defer store.UnregisterDeviceBuffer(devBuf)
+
+	// 1. 32 scattered 4 KiB sparse (SliceID==0) reads must stripe across zeroSlot and coalesce into 1 OpReadV.
+	var sparseReqs []DeviceReadReq
+	for i := 0; i < 32; i++ {
+		sparseReqs = append(sparseReqs, DeviceReadReq{
+			SliceID: 0, Len: ioUnit, Dst: devBuf, DstOff: uint64(i*2) * ioUnit,
+		})
+	}
+	tr.mu.Lock()
+	tr.recordedOps = nil
+	tr.mu.Unlock()
+	if err := store.ReadDeviceBatch(context.Background(), sparseReqs); err != nil {
+		t.Fatalf("sparse batch failed: %v", err)
+	}
+	tr.mu.Lock()
+	sparseOps := append([]xdsclient.IOOp(nil), tr.recordedOps...)
+	tr.mu.Unlock()
+	if len(sparseOps) != 1 || sparseOps[0].Kind != xdsclient.OpReadV || len(sparseOps[0].Slices) != 32 {
+		t.Fatalf("expected 32 scattered sparse reads to coalesce into 1 OpReadV(32 slices), got %d ops (%+v)", len(sparseOps), sparseOps)
+	}
+	zeros := make([]byte, ioUnit)
+	sentinels := bytes.Repeat([]byte{0xAA}, ioUnit)
+	for i := 0; i < 32; i++ {
+		off := uint64(i*2) * ioUnit
+		if !bytes.Equal(vram[off:off+ioUnit], zeros) {
+			t.Fatalf("sparse page %d not zero-filled", i)
+		}
+		if !bytes.Equal(vram[off+ioUnit:off+2*ioUnit], sentinels) {
+			t.Fatalf("sparse page %d corrupted adjacent sentinel", i)
+		}
+	}
+
+	// 2. Warm block 2001, then submit 32 SHUFFLED 4 KiB KV-cache pages -> must sort & coalesce into 1 OpReadV.
+	if err := store.ReadDeviceBatch(context.Background(), []DeviceReadReq{
+		{SliceID: 2001, SliceLen: blockSize, SliceOff: 0, Len: blockSize, Dst: devBuf, DstOff: 0},
+	}); err != nil {
+		t.Fatalf("warm block 2001: %v", err)
+	}
+	order := []int{17, 3, 29, 0, 14, 22, 8, 31, 1, 25, 11, 6, 19, 28, 4, 12,
+		27, 9, 20, 2, 15, 30, 7, 24, 13, 5, 18, 26, 10, 21, 16, 23}
+	var kvReqs []DeviceReadReq
+	for i, blkPage := range order {
+		kvReqs = append(kvReqs, DeviceReadReq{
+			SliceID:  2001,
+			SliceLen: blockSize,
+			SliceOff: blkPage * ioUnit,
+			Len:      ioUnit,
+			Dst:      devBuf,
+			DstOff:   uint64(i*2) * ioUnit,
+		})
+	}
+	tr.mu.Lock()
+	tr.recordedOps = nil
+	tr.mu.Unlock()
+	if err := store.ReadDeviceBatch(context.Background(), kvReqs); err != nil {
+		t.Fatalf("unsorted KV batch failed: %v", err)
+	}
+	tr.mu.Lock()
+	kvOps := append([]xdsclient.IOOp(nil), tr.recordedOps...)
+	tr.mu.Unlock()
+	if len(kvOps) != 1 || kvOps[0].Kind != xdsclient.OpReadV || len(kvOps[0].Slices) != 32 {
+		t.Fatalf("expected 32 shuffled same-block KV reads to sort & coalesce into 1 OpReadV(32 slices), got %d ops", len(kvOps))
+	}
+	for i, blkPage := range order {
+		dstOff := uint64(i*2) * ioUnit
+		srcOff := blkPage * ioUnit
+		if !bytes.Equal(vram[dstOff:dstOff+ioUnit], payload[srcOff:srcOff+ioUnit]) {
+			t.Fatalf("unsorted KV page %d (src=%d) data mismatch", i, blkPage)
+		}
+	}
+}
+
+func TestXDSBatchedRMWParallelColdUnalignedAndCPUPoolCapFallback(t *testing.T) {
+	const (
+		blockSize = 256 << 10
+		ioUnit    = 4 << 10
+		totalSize = 4 * blockSize // 1 MiB = 4 blocks
+	)
+	store, tr := newTestXDSCachedStore(t, "none", blockSize, 2<<20, 4)
+	defer store.Close()
+	xc := store.xdsCache()
+
+	payload := make([]byte, totalSize)
+	for i := range payload {
+		payload[i] = byte((i*37 + i/512) ^ 0x91)
+	}
+	writeTestSlice(t, store, 2002, payload)
+
+	vram, devPtr := tr.allocVRAM(2 << 20)
+	for i := range vram {
+		vram[i] = 0xD7
+	}
+	devBuf, err := store.RegisterDeviceBuffer(devPtr, uint64(len(vram)))
+	if err != nil {
+		t.Fatalf("RegisterDeviceBuffer: %v", err)
+	}
+	defer store.UnregisterDeviceBuffer(devBuf)
+
+	// 1. Cold unaligned safetensors spanning all 4 blocks exercises concurrent pinOrPopulateBlocks.
+	var unalReqs []DeviceReadReq
+	for i := 0; i < 8; i++ {
+		unalReqs = append(unalReqs, DeviceReadReq{
+			SliceID:  2002,
+			SliceLen: totalSize,
+			SliceOff: 1337 + i*(120<<10),
+			Len:      120 << 10,
+			Dst:      devBuf,
+			DstOff:   uint64(i) * (120 << 10),
+		})
+	}
+	if err := store.ReadDeviceBatch(context.Background(), unalReqs); err != nil {
+		t.Fatalf("cold unaligned batch failed: %v", err)
+	}
+	for _, r := range unalReqs {
+		if !bytes.Equal(vram[r.DstOff:r.DstOff+uint64(r.Len)], payload[r.SliceOff:r.SliceOff+r.Len]) {
+			t.Fatalf("cold unaligned off=%d mismatch", r.SliceOff)
+		}
+	}
+
+	// 2. 32 non-4K-length tail RMWs (block already warm): must batch into <=4 ExecOps (not 32*5=160!).
+	for i := range vram {
+		vram[i] = 0xD7
+	}
+	var tailReqs []DeviceReadReq
+	for i := 0; i < 32; i++ {
+		// 6144 B = 4096 B aligned + 2048 B tail RMW, spaced every 8 KiB so tails touch distinct 4K sectors.
+		off := i * (8 << 10)
+		tailReqs = append(tailReqs, DeviceReadReq{
+			SliceID:  2002,
+			SliceLen: totalSize,
+			SliceOff: off,
+			Len:      6144,
+			Dst:      devBuf,
+			DstOff:   uint64(off),
+		})
+	}
+	beforeExec := tr.execCalls.Load()
+	if err := store.ReadDeviceBatch(context.Background(), tailReqs); err != nil {
+		t.Fatalf("batched tail RMW failed: %v", err)
+	}
+	execDelta := tr.execCalls.Load() - beforeExec
+	// 1 ExecOps for aligned middle + 4 ExecOps for all 32 batched tail RMWs = 5 total!
+	if execDelta > 8 {
+		t.Fatalf("expected batched tail RMW to use <=8 ExecOps, got %d", execDelta)
+	}
+	for _, r := range tailReqs {
+		if !bytes.Equal(vram[r.DstOff:r.DstOff+uint64(r.Len)], payload[r.SliceOff:r.SliceOff+r.Len]) {
+			t.Fatalf("tail RMW off=%d data mismatch", r.SliceOff)
+		}
+		// Sentinel bytes right after 6144 up to 8192 must remain untouched 0xD7!
+		for b := r.DstOff + 6144; b < r.DstOff+8192; b++ {
+			if vram[b] != 0xD7 {
+				t.Fatalf("tail RMW corrupted sentinel at %d: got 0x%02x", b, vram[b])
+			}
+		}
+	}
+
+	// 3. Tightly packed non-4K tensors starting at dstOff=513 (interior boundary sectors have full 4K coverage!).
+	for i := range vram {
+		vram[i] = 0xE5
+	}
+	var packedReqs []DeviceReadReq
+	var foff, doff = 777, uint64(513)
+	for i := 0; i < 16; i++ {
+		sz := 6144 + (i%3)*512
+		packedReqs = append(packedReqs, DeviceReadReq{
+			SliceID:  2002,
+			SliceLen: totalSize,
+			SliceOff: foff,
+			Len:      sz,
+			Dst:      devBuf,
+			DstOff:   doff,
+		})
+		foff += sz
+		doff += uint64(sz)
+	}
+	if err := store.ReadDeviceBatch(context.Background(), packedReqs); err != nil {
+		t.Fatalf("packed non-4K RMW batch failed: %v", err)
+	}
+	for i, r := range packedReqs {
+		if !bytes.Equal(vram[r.DstOff:r.DstOff+uint64(r.Len)], payload[r.SliceOff:r.SliceOff+r.Len]) {
+			t.Fatalf("packed non-4K req %d mismatch", i)
+		}
+	}
+	if vram[512] != 0xE5 || vram[doff] != 0xE5 {
+		t.Fatalf("packed non-4K RMW corrupted outer sentinels: pre=0x%02x post=0x%02x", vram[512], vram[doff])
+	}
+
+	// 4. Graceful AllocCPUBuffer ENOMEM fallback: cap cpuAllocLimit and wait on returned buffer instead of failing.
+	tr.mu.Lock()
+	tr.allocErr = syscall.ENOMEM
+	tr.mu.Unlock()
+	// Borrow all currently allocated CPU buffers (defaultXDSPrealloc=4).
+	xc.cpuMu.Lock()
+	existing := len(xc.cpuAll)
+	xc.cpuMu.Unlock()
+	held := make([]*xdsCPUBuf, 0, existing)
+	for i := 0; i < existing; i++ {
+		b, err := xc.acquireCPUBuf(context.Background())
+		if err != nil {
+			t.Fatalf("acquire existing cbuf %d: %v", i, err)
+		}
+		held = append(held, b)
+	}
+	waitDone := make(chan error, 1)
+	go func() {
+		b, err := xc.acquireCPUBuf(context.Background())
+		if err == nil {
+			b.release()
+		}
+		waitDone <- err
+	}()
+	time.Sleep(15 * time.Millisecond)
+	held[0].release()
+	if err := <-waitDone; err != nil {
+		t.Fatalf("expected graceful cpuPool wait on ENOMEM fallback, got %v", err)
+	}
+	for i := 1; i < len(held); i++ {
+		held[i].release()
 	}
 }

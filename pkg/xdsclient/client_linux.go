@@ -121,13 +121,28 @@ type batchReq struct {
 }
 
 type ctrlReq struct {
-	fn   func(c *C.xds_client_t) error
-	done chan error
+	fn          func(c *C.xds_client_t) error
+	unregBufRef uint64 // non-zero for buffer unregister: may execute while unrelated bufRefs are in flight
+	done        chan error
 }
 
 type inflightEntry struct {
 	batch         *activeBatch
 	expectedBytes uint64
+	bufRef        uint64
+	slices        []BufferSlice
+}
+
+func (e inflightEntry) usesBufRef(ref uint64) bool {
+	if e.bufRef == ref {
+		return true
+	}
+	for i := range e.slices {
+		if e.slices[i].BufferRef == ref {
+			return true
+		}
+	}
+	return false
 }
 
 type activeBatch struct {
@@ -424,7 +439,7 @@ func (c *Client) UnregisterDeviceBuffer(bufRef uint64) error {
 		}
 		return syscall.EBUSY
 	}
-	return c.execControl(func(raw *C.xds_client_t) error {
+	return c.execControlForBuf(bufRef, func(raw *C.xds_client_t) error {
 		if rc := C.xds_client_unregister_buffer(raw, C.uint64_t(bufRef)); rc != 0 {
 			return xdsErr("unregister_buffer", int(rc))
 		}
@@ -549,9 +564,14 @@ func (c *Client) ExecOps(ops []IOOp, timeout time.Duration) error {
 }
 
 func (c *Client) execControl(fn func(raw *C.xds_client_t) error) error {
+	return c.execControlForBuf(0, fn)
+}
+
+func (c *Client) execControlForBuf(unregBufRef uint64, fn func(raw *C.xds_client_t) error) error {
 	req := &ctrlReq{
-		fn:   fn,
-		done: make(chan error, 1),
+		fn:          fn,
+		unregBufRef: unregBufRef,
+		done:        make(chan error, 1),
 	}
 	c.inMu.Lock()
 	if c.stopping || c.faultErr != nil {
@@ -721,20 +741,40 @@ func (c *Client) runLoop() {
 			failAllPending(ErrClosed)
 		}
 
-		// Execute queued control ops once SHM ring has no active in-flight I/O.
-		if faultErr == nil && !stopping && len(pendingCtrls) > 0 && len(inflight) == 0 {
+		// Execute queued control ops on the runLoop goroutine.
+		// Buffer unregistration uses control_fd + readv_groups check only, so it can execute
+		// immediately whenever NO in-flight op references that specific bufRef (avoiding 30+ms
+		// drain stalls behind unrelated streaming buffers). SHM-ring control ops (GetBlob/
+		// ReleaseBlob/FreeCPUBuffer) still wait for len(inflight) == 0.
+		if faultErr == nil && !stopping && len(pendingCtrls) > 0 {
 			ctrl := pendingCtrls[0]
-			pendingCtrls = pendingCtrls[1:]
-			ctrl.done <- ctrl.fn(c.raw)
-			continue
+			canRun := len(inflight) == 0
+			if !canRun && ctrl.unregBufRef != 0 {
+				canRun = true
+				for _, entry := range inflight {
+					if entry.usesBufRef(ctrl.unregBufRef) {
+						canRun = false
+						break
+					}
+				}
+			}
+			if canRun {
+				pendingCtrls = pendingCtrls[1:]
+				ctrl.done <- ctrl.fn(c.raw)
+				continue
+			}
 		}
 
 		// Enforce deadlines by scanning only activeBatches (typically len==1) instead of
 		// iterating the full O(QD) inflight map on every pump turn, while preserving strict
 		// separation between in-flight timeouts (session fault) and purely queued timeouts.
-		var minDeadline time.Time
+		// Sample time.Now() at most once per turn and reuse across submission & poll wait.
+		var (
+			now         time.Time
+			minDeadline time.Time
+		)
 		if faultErr == nil && len(activeBatches) > 0 {
-			now := time.Now()
+			now = time.Now()
 			var inflightMin time.Time
 			for _, b := range activeBatches {
 				if b.inflight > 0 {
@@ -804,7 +844,9 @@ func (c *Client) runLoop() {
 				avail = maxPumpBatch
 			}
 			sliceBuf = sliceBuf[:0]
-			now := time.Now()
+			if now.IsZero() {
+				now = time.Now()
+			}
 			for pending.len() > 0 && nSub < avail {
 				q := pending.popFront()
 				if q.batch.expiredUnsent {
@@ -857,7 +899,10 @@ func (c *Client) runLoop() {
 			if len(inflight) > 0 {
 				waitUs = 200
 				if !minDeadline.IsZero() {
-					rem := time.Until(minDeadline)
+					if now.IsZero() {
+						now = time.Now()
+					}
+					rem := minDeadline.Sub(now)
 					if rem <= 0 {
 						waitUs = 0
 					} else if us := rem.Microseconds(); us < int64(waitUs) {
@@ -933,6 +978,8 @@ func (c *Client) pumpOnce(
 			inflight[reqID] = inflightEntry{
 				batch:         q.batch,
 				expectedBytes: uint64(submitOps[i].size),
+				bufRef:        q.op.BufferRef,
+				slices:        q.op.Slices,
 			}
 			q.batch.inflight++
 			continue
@@ -1048,6 +1095,10 @@ func newTestDispatcherClient(qd int, fn func(ops []testPumpOp, results []testPum
 
 func (c *Client) execControlForTest(fn func() error) error {
 	return c.execControl(func(_ *C.xds_client_t) error { return fn() })
+}
+
+func (c *Client) execControlForBufTest(bufRef uint64, fn func() error) error {
+	return c.execControlForBuf(bufRef, func(_ *C.xds_client_t) error { return fn() })
 }
 
 func (c *Client) setTestCloseHook(timeout time.Duration, fn func()) {

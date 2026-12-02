@@ -17,10 +17,13 @@
 package chunk
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"io"
+	"runtime"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -34,6 +37,7 @@ var errXDSCacheFull = errors.New("xds cache is full")
 const (
 	defaultXDSIOUTimeout = 30 * time.Second
 	defaultXDSCPUPoolCap = 16
+	maxXDSCPUPoolCap     = 64
 	defaultXDSPrealloc   = 4
 )
 
@@ -146,13 +150,15 @@ type xdsCache struct {
 	reservedSlots int
 
 	// Reusable pool of xDS shared hugepage CPU buffers (zero-copy DMA with xds_service).
-	cpuPool    chan *xdsCPUBuf
-	cpuMu      sync.Mutex
-	cpuAll     []*xdsCPUBuf
-	cpuPoolCap int
-	closeMu    sync.RWMutex
-	closeCh    chan struct{}
-	cpuWG      sync.WaitGroup
+	cpuPool       chan *xdsCPUBuf
+	decompSem     chan struct{} // bounds concurrent CPU decompression to GOMAXPROCS while allowing up to 64 network downloads
+	cpuMu         sync.Mutex
+	cpuAll        []*xdsCPUBuf
+	cpuPoolCap    int // immutable initial max capacity
+	cpuAllocLimit int // guarded by cpuMu; shrinks gracefully if hugepage alloc hits ENOMEM
+	closeMu       sync.RWMutex
+	closeCh       chan struct{}
+	cpuWG         sync.WaitGroup
 
 	mu         sync.Mutex
 	cond       *sync.Cond
@@ -238,8 +244,8 @@ func newXDSCacheWithTransport(client xdsTransport, config *Config) (*xdsCache, e
 		timeout = defaultXDSIOUTimeout
 	}
 	poolCap := defaultXDSCPUPoolCap
-	if config.MaxDownload > 0 && config.MaxDownload < poolCap {
-		poolCap = config.MaxDownload
+	if config.MaxDownload > 0 {
+		poolCap = min(config.MaxDownload, maxXDSCPUPoolCap)
 	}
 	if poolCap < 2 {
 		poolCap = 2
@@ -260,7 +266,9 @@ func newXDSCacheWithTransport(client xdsTransport, config *Config) (*xdsCache, e
 		reservedSlots: reservedSlots,
 		waveBudget:    waveBudget,
 		cpuPool:       make(chan *xdsCPUBuf, poolCap),
+		decompSem:     make(chan struct{}, max(2, runtime.GOMAXPROCS(0))),
 		cpuPoolCap:    poolCap,
+		cpuAllocLimit: poolCap,
 		closeCh:       make(chan struct{}),
 		entries:       make(map[xdsBlockKey]*xdsEntry, 1024),
 		loading:       make(map[xdsBlockKey]*xdsLoadCall),
@@ -390,20 +398,29 @@ func (c *xdsCache) acquireCPUBuf(ctx context.Context) (*xdsCPUBuf, error) {
 	}
 
 	c.cpuMu.Lock()
-	if !c.closed.Load() && len(c.cpuAll) < c.cpuPoolCap {
+	if !c.closed.Load() && len(c.cpuAll) < c.cpuAllocLimit {
 		raw, err := c.client.AllocCPUBuffer(c.slotSize)
 		if err != nil {
+			// If hugepages are exhausted while existing buffers are still circulating in a healthy
+			// session, gracefully cap the pool size and wait for a returned buffer instead of failing.
+			if len(c.cpuAll) > 0 && !c.closed.Load() && c.client.Faulted() == nil && !c.client.HasUncompletedDMA() {
+				c.cpuAllocLimit = len(c.cpuAll)
+				c.cpuMu.Unlock()
+			} else {
+				c.cpuMu.Unlock()
+				c.cpuWG.Done()
+				return nil, err
+			}
+		} else {
+			b := &xdsCPUBuf{buf: raw, cache: c}
+			b.refs.Store(1)
+			c.cpuAll = append(c.cpuAll, b)
 			c.cpuMu.Unlock()
-			c.cpuWG.Done()
-			return nil, err
+			return b, nil
 		}
-		b := &xdsCPUBuf{buf: raw, cache: c}
-		b.refs.Store(1)
-		c.cpuAll = append(c.cpuAll, b)
+	} else {
 		c.cpuMu.Unlock()
-		return b, nil
 	}
-	c.cpuMu.Unlock()
 
 	select {
 	case b := <-c.cpuPool:
@@ -446,9 +463,12 @@ func (c *xdsCache) tryAcquireCPUBuf() (*xdsCPUBuf, bool) {
 	}
 
 	c.cpuMu.Lock()
-	if !c.closed.Load() && len(c.cpuAll) < c.cpuPoolCap {
+	if !c.closed.Load() && len(c.cpuAll) < c.cpuAllocLimit {
 		raw, err := c.client.AllocCPUBuffer(c.slotSize)
 		if err != nil {
+			if len(c.cpuAll) > 0 && !c.closed.Load() && c.client.Faulted() == nil && !c.client.HasUncompletedDMA() {
+				c.cpuAllocLimit = len(c.cpuAll)
+			}
 			c.cpuMu.Unlock()
 			c.cpuWG.Done()
 			return nil, false
@@ -647,21 +667,162 @@ func (c *xdsCache) pin(key xdsBlockKey) *xdsEntry {
 	return e
 }
 
+var (
+	xdsPinnedPool = sync.Pool{
+		New: func() any {
+			s := make([]*xdsEntry, 0, 256)
+			return &s
+		},
+	}
+	xdsIOOpPool = sync.Pool{
+		New: func() any {
+			s := make([]xdsclient.IOOp, 0, 256)
+			return &s
+		},
+	}
+)
+
+func borrowXDSPinned(hint int) *[]*xdsEntry {
+	p := xdsPinnedPool.Get().(*[]*xdsEntry)
+	if cap(*p) < hint {
+		*p = make([]*xdsEntry, 0, hint)
+	} else {
+		*p = (*p)[:0]
+	}
+	return p
+}
+
+func releaseXDSPinned(p *[]*xdsEntry) {
+	if p == nil {
+		return
+	}
+	s := *p
+	clear(s)
+	if cap(s) > 16384 {
+		return
+	}
+	*p = s[:0]
+	xdsPinnedPool.Put(p)
+}
+
+func borrowXDSIOOps(hint int) *[]xdsclient.IOOp {
+	p := xdsIOOpPool.Get().(*[]xdsclient.IOOp)
+	if cap(*p) < hint {
+		*p = make([]xdsclient.IOOp, 0, hint)
+	} else {
+		*p = (*p)[:0]
+	}
+	return p
+}
+
+func releaseXDSIOOps(p *[]xdsclient.IOOp) {
+	if p == nil {
+		return
+	}
+	s := *p
+	clear(s)
+	if cap(s) > 16384 {
+		return
+	}
+	*p = s[:0]
+	xdsIOOpPool.Put(p)
+}
+
+// coalesceSortedReadOps orders hitOps by (BlobHandle, BlobOffset) using O(N log N) pdqsort
+// and merges newly adjacent same-slot ranges into OpRead/OpReadV (recovering OpReadV throughput
+// for unsorted dense KV-cache batches and interleaved sparse zero-fills).
+func coalesceSortedReadOps(ops []xdsclient.IOOp, slotSize uint64) []xdsclient.IOOp {
+	slices.SortFunc(ops, func(a, b xdsclient.IOOp) int {
+		if a.BlobHandle != b.BlobHandle {
+			return cmp.Compare(a.BlobHandle, b.BlobHandle)
+		}
+		if a.BlobOffset != b.BlobOffset {
+			return cmp.Compare(a.BlobOffset, b.BlobOffset)
+		}
+		if a.BufferRef != b.BufferRef {
+			return cmp.Compare(a.BufferRef, b.BufferRef)
+		}
+		return cmp.Compare(a.BufferOffset, b.BufferOffset)
+	})
+	canMerge := false
+	for i := 1; i < len(ops); i++ {
+		prev, cur := &ops[i-1], &ops[i]
+		if prev.BlobHandle == cur.BlobHandle &&
+			prev.BlobOffset/slotSize == cur.BlobOffset/slotSize &&
+			prev.BlobOffset+prev.Size == cur.BlobOffset {
+			canMerge = true
+			break
+		}
+	}
+	if !canMerge {
+		return ops
+	}
+	out := ops[:0]
+	for i := range ops {
+		op := ops[i]
+		if op.Kind == xdsclient.OpRead {
+			out = appendCoalescedReadOp(out, slotSize, op.BlobHandle, op.BlobOffset, op.Size, op.BufferRef, op.BufferOffset)
+			continue
+		}
+		if op.Kind == xdsclient.OpReadV && len(op.Slices) > 0 {
+			if n := len(out); n > 0 {
+				last := &out[n-1]
+				if last.BlobHandle == op.BlobHandle &&
+					last.BlobOffset/slotSize == op.BlobOffset/slotSize &&
+					last.BlobOffset+last.Size == op.BlobOffset {
+					off := op.BlobOffset
+					for _, sl := range op.Slices {
+						out = appendCoalescedReadOp(out, slotSize, op.BlobHandle, off, sl.Length, sl.BufferRef, sl.Offset)
+						off += sl.Length
+					}
+					continue
+				}
+			}
+		}
+		out = append(out, op)
+	}
+	clear(ops[len(out):])
+	return out
+}
+
 // pinBatch looks up and pins all aligned tasks under a single mutex acquisition, building
 // coalesced hitOps directly and returning any uncached tasks as misses.
-func (c *xdsCache) pinBatch(tasks []alignedBlockTask) (pinned []*xdsEntry, hitOps []xdsclient.IOOp, misses []alignedBlockTask, hitCnt int, hitBytes int64) {
-	pinned = make([]*xdsEntry, 0, len(tasks))
-	hitOps = make([]xdsclient.IOOp, 0, len(tasks))
+// Sparse zero-fills stripe across the entire zeroSlot to avoid single-LBA SSD contention
+// and coalesce into OpReadV. Unsorted multi-hit batches are stably sorted & coalesced
+// outside c.mu.
+func (c *xdsCache) pinBatch(tasks []alignedBlockTask) (pinnedPtr *[]*xdsEntry, hitOpsPtr *[]xdsclient.IOOp, misses []alignedBlockTask, hitCnt int, hitBytes int64) {
+	pinnedPtr = borrowXDSPinned(len(tasks))
+	hitOpsPtr = borrowXDSIOOps(len(tasks))
+	pinned := *pinnedPtr
+	hitOps := *hitOpsPtr
+
+	var (
+		zeroCursor uint64
+		zeroCnt    int
+		zeroBytes  uint64
+		uniqSlots  [16]*xdsEntry
+		nSlots     int
+		manySlots  bool
+	)
 
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	if c.closed.Load() {
+		c.mu.Unlock()
+		releaseXDSPinned(pinnedPtr)
+		releaseXDSIOOps(hitOpsPtr)
 		misses = append(misses, tasks...)
 		return nil, nil, misses, 0, 0
 	}
-	for _, t := range tasks {
+	for i := range tasks {
+		t := &tasks[i]
 		if t.sliceID == 0 {
-			hitOps = appendCoalescedReadOp(hitOps, c.slotSize, c.zeroBlob, c.zeroOff, t.length, t.dstRef, t.dstOff)
+			if zeroCursor+t.length > c.slotSize {
+				zeroCursor = 0
+			}
+			hitOps = appendCoalescedReadOp(hitOps, c.slotSize, c.zeroBlob, c.zeroOff+zeroCursor, t.length, t.dstRef, t.dstOff)
+			zeroCursor += t.length
+			zeroCnt++
+			zeroBytes += t.length
 			continue
 		}
 		if e := c.entries[t.key]; e != nil {
@@ -671,11 +832,46 @@ func (c *xdsCache) pinBatch(tasks []alignedBlockTask) (pinned []*xdsEntry, hitOp
 			hitOps = appendCoalescedReadOp(hitOps, c.slotSize, e.blobHandle, e.blobOff+t.blockOff, t.length, t.dstRef, t.dstOff)
 			hitCnt++
 			hitBytes += int64(t.length)
+			if !manySlots {
+				seen := false
+				for j := 0; j < nSlots; j++ {
+					if uniqSlots[j] == e {
+						seen = true
+						break
+					}
+				}
+				if !seen {
+					if nSlots < len(uniqSlots) {
+						uniqSlots[nSlots] = e
+						nSlots++
+					} else {
+						manySlots = true
+					}
+				}
+			}
 			continue
 		}
-		misses = append(misses, t)
+		misses = append(misses, *t)
 	}
-	return pinned, hitOps, misses, hitCnt, hitBytes
+	c.mu.Unlock()
+
+	// Only sort & coalesce unsorted hitOps when slot fill density is >=25% (e.g. dense KV-cache
+	// pages within a few 4 MiB blocks or interleaved sparse reads). Sparse random 4K batches
+	// across many blocks rarely coalesce and sorting them wastes CPU & hurts SSD channel striping.
+	totalHits := hitCnt + zeroCnt
+	if len(hitOps) >= 8 && len(hitOps) > totalHits/2 && !manySlots {
+		effSlots := nSlots
+		if zeroCnt > 0 {
+			effSlots++
+		}
+		totalHitBytes := uint64(hitBytes) + zeroBytes
+		if effSlots > 0 && totalHitBytes*4 >= uint64(effSlots)*c.slotSize {
+			hitOps = coalesceSortedReadOps(hitOps, c.slotSize)
+		}
+	}
+	*pinnedPtr = pinned
+	*hitOpsPtr = hitOps
+	return pinnedPtr, hitOpsPtr, misses, hitCnt, hitBytes
 }
 
 func (c *xdsCache) unpin(e *xdsEntry) {

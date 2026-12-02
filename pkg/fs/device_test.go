@@ -19,6 +19,7 @@ package fs
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"io"
 	"math/rand"
 	"sync"
@@ -392,5 +393,132 @@ func TestDeviceReadMultiChunkSparseDirtyFlushAndBatch(t *testing.T) {
 	}
 	if !devStore.closed.Load() {
 		t.Fatal("expected FileSystem.Close to close DeviceStore")
+	}
+}
+
+func TestDeviceBatchFragmentedBinarySearchAndParallelColdMeta(t *testing.T) {
+	jfs, devStore := createTestDeviceFS(t)
+	defer jfs.Close()
+	jfs.conf.Meta.OpenCache = 0 // exercise parallel m.Read prefetch path on >=16 distinct files
+	ctx := meta.NewContext(1, 0, []uint32{0})
+
+	// 1. Create a fragmented file with 32 flushed 8 KiB slices (>8 threshold for O(log S) lookup).
+	const (
+		numSlices = 32
+		sliceSize = 8 << 10
+		totalSize = numSlices * sliceSize
+	)
+	expected := make([]byte, totalSize)
+	for i := range expected {
+		expected[i] = byte((i*13 + i/4096) ^ 0x6B)
+	}
+	ff, eno := jfs.Create(ctx, "/frag.bin", 0666, 022)
+	if eno != 0 {
+		t.Fatalf("create /frag.bin: %s", eno)
+	}
+	for i := 0; i < numSlices; i++ {
+		if _, eno := ff.Write(ctx, expected[i*sliceSize:(i+1)*sliceSize]); eno != 0 {
+			t.Fatalf("write slice %d: %s", i, eno)
+		}
+		if eno := ff.Flush(ctx); eno != 0 {
+			t.Fatalf("flush slice %d: %s", i, eno)
+		}
+	}
+	// Extend with 16 KiB trailing sparse hole to test binary-search beyond ends[last].
+	if eno := ff.Truncate(ctx, uint64(totalSize+(16<<10))); eno != 0 {
+		t.Fatalf("truncate: %s", eno)
+	}
+	if eno := ff.Close(ctx); eno != 0 {
+		t.Fatalf("close /frag.bin: %s", eno)
+	}
+
+	rf, eno := jfs.Open(ctx, "/frag.bin", vfs.MODE_MASK_R)
+	if eno != 0 {
+		t.Fatalf("open /frag.bin: %s", eno)
+	}
+	defer rf.Close(ctx)
+
+	vram, vramPtr := devStore.allocVRAM(512 << 10)
+	for i := range vram {
+		vram[i] = 0xCC
+	}
+	buf, eno := jfs.RegisterDeviceBuffer(vramPtr, uint64(len(vram)))
+	if eno != 0 {
+		t.Fatalf("RegisterDeviceBuffer: %s", eno)
+	}
+	defer jfs.UnregisterDeviceBuffer(buf)
+
+	var reqs []DeviceFileReadReq
+	var dstPos uint64
+	// Test start, cross-slice boundaries, end of written slices, and trailing sparse hole.
+	offsets := []struct {
+		off int64
+		len uint64
+	}{
+		{0, 4096},
+		{sliceSize - 4096, 8192},    // spans slice 0 -> 1
+		{15*sliceSize + 4096, 8192}, // spans slice 15 -> 16
+		{31*sliceSize + 4096, 4096}, // last written 4K
+		{totalSize, 8192},           // pure trailing sparse hole
+		{totalSize - 4096, 12288},   // spans last written 4K + 8K hole
+	}
+	for _, tc := range offsets {
+		reqs = append(reqs, DeviceFileReadReq{
+			File: rf, Buf: buf, DstOff: dstPos, Len: tc.len, FileOff: tc.off,
+		})
+		dstPos += tc.len
+	}
+	counts, eno := jfs.PreadDeviceBatch(ctx, reqs)
+	if eno != 0 {
+		t.Fatalf("fragmented PreadDeviceBatch: %s", eno)
+	}
+	dstPos = 0
+	for i, tc := range offsets {
+		if uint64(counts[i]) != tc.len {
+			t.Fatalf("req %d count=%d want=%d", i, counts[i], tc.len)
+		}
+		got := vram[dstPos : dstPos+tc.len]
+		want := make([]byte, tc.len)
+		if tc.off < totalSize {
+			copyLen := min(int(tc.len), totalSize-int(tc.off))
+			copy(want[:copyLen], expected[tc.off:int(tc.off)+copyLen])
+		}
+		if !bytes.Equal(got, want) {
+			t.Fatalf("req %d (off=%d len=%d) data mismatch", i, tc.off, tc.len)
+		}
+		dstPos += tc.len
+	}
+
+	// 2. 20 distinct files with OpenCache=0 exercises parallel m.Read prefetch path.
+	const nFiles = 20
+	files := make([]*File, nFiles)
+	multiReqs := make([]DeviceFileReadReq, nFiles)
+	for i := 0; i < nFiles; i++ {
+		p := fmt.Sprintf("/cold_%02d.bin", i)
+		wf, eno := jfs.Create(ctx, p, 0666, 022)
+		if eno != 0 {
+			t.Fatalf("create %s: %s", p, eno)
+		}
+		if _, eno := wf.Write(ctx, bytes.Repeat([]byte{byte(i + 1)}, 4096)); eno != 0 {
+			t.Fatalf("write %s: %s", p, eno)
+		}
+		_ = wf.Close(ctx)
+		f, eno := jfs.Open(ctx, p, vfs.MODE_MASK_R)
+		if eno != 0 {
+			t.Fatalf("open %s: %s", p, eno)
+		}
+		defer f.Close(ctx)
+		files[i] = f
+		multiReqs[i] = DeviceFileReadReq{File: f, Buf: buf, DstOff: uint64(i) * 4096, Len: 4096, FileOff: 0}
+	}
+	clear(vram[:nFiles*4096])
+	mCounts, eno := jfs.PreadDeviceBatch(ctx, multiReqs)
+	if eno != 0 {
+		t.Fatalf("parallel cold meta PreadDeviceBatch: %s", eno)
+	}
+	for i := 0; i < nFiles; i++ {
+		if mCounts[i] != 4096 || !bytes.Equal(vram[i*4096:(i+1)*4096], bytes.Repeat([]byte{byte(i + 1)}, 4096)) {
+			t.Fatalf("parallel cold meta file %d mismatch", i)
+		}
 	}
 }

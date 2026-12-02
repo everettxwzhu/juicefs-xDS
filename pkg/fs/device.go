@@ -21,6 +21,7 @@ import (
 	"errors"
 	"io"
 	"runtime/trace"
+	"sync"
 	"syscall"
 
 	"github.com/juicedata/juicefs/pkg/chunk"
@@ -81,6 +82,96 @@ type batchChunkKey struct {
 	indx  uint32
 }
 
+type cachedChunkSlices struct {
+	slices []meta.Slice
+	ends   []uint32 // cumulative end offsets, lazily populated when len(slices) > 8 for O(log S) lookup
+}
+
+func makeCachedChunkSlices(slices []meta.Slice) cachedChunkSlices {
+	cs := cachedChunkSlices{slices: slices}
+	if len(slices) > 8 {
+		ends := make([]uint32, len(slices))
+		var pos uint32
+		for i := range slices {
+			pos += slices[i].Len
+			ends[i] = pos
+		}
+		cs.ends = ends
+	}
+	return cs
+}
+
+type batchChunkCache struct {
+	hasLast bool
+	lastKey batchChunkKey
+	lastVal cachedChunkSlices
+	m       map[batchChunkKey]cachedChunkSlices
+}
+
+func (c *batchChunkCache) get(k batchChunkKey) (cachedChunkSlices, bool) {
+	if c.hasLast && c.lastKey == k {
+		return c.lastVal, true
+	}
+	if c.m != nil {
+		if v, ok := c.m[k]; ok {
+			c.lastKey = k
+			c.lastVal = v
+			c.hasLast = true
+			return v, true
+		}
+	}
+	return cachedChunkSlices{}, false
+}
+
+func (c *batchChunkCache) put(k batchChunkKey, v cachedChunkSlices, hint int) {
+	if !c.hasLast {
+		c.lastKey = k
+		c.lastVal = v
+		c.hasLast = true
+		return
+	}
+	if c.lastKey == k {
+		c.lastVal = v
+		return
+	}
+	if c.m == nil {
+		c.m = make(map[batchChunkKey]cachedChunkSlices, min(hint, 64))
+		c.m[c.lastKey] = c.lastVal
+	}
+	c.m[k] = v
+	c.lastKey = k
+	c.lastVal = v
+}
+
+var deviceSliceReqPool = sync.Pool{
+	New: func() any {
+		s := make([]chunk.DeviceReadReq, 0, 256)
+		return &s
+	},
+}
+
+func borrowDeviceSliceReqs(hint int) *[]chunk.DeviceReadReq {
+	p := deviceSliceReqPool.Get().(*[]chunk.DeviceReadReq)
+	if cap(*p) < hint {
+		*p = make([]chunk.DeviceReadReq, 0, hint)
+	} else {
+		*p = (*p)[:0]
+	}
+	return p
+}
+
+func releaseDeviceSliceReqs(p *[]chunk.DeviceReadReq) {
+	s := *p
+	// Clear Dst pointers so pooled slices never retain DeviceBuffer objects for GC.
+	clear(s)
+	if cap(s) > 16384 {
+		// Don't retain gigantic one-off allocations forever in sync.Pool.
+		return
+	}
+	*p = s[:0]
+	deviceSliceReqPool.Put(p)
+}
+
 // PreadDeviceBatch executes multiple cross-file / scattered device-memory reads in one
 // batched submission to saturate xDS NVMe-to-VRAM queue depth.
 func (fs *FileSystem) PreadDeviceBatch(ctx meta.Context, reqs []DeviceFileReadReq) (counts []int64, err syscall.Errno) {
@@ -102,10 +193,32 @@ func (fs *FileSystem) PreadDeviceBatch(ctx meta.Context, reqs []DeviceFileReadRe
 	// Phase 1: Validate all requests and snapshot/flush every distinct *File BEFORE
 	// building the per-batch chunk slice cache so a later dirty writer's Flush cannot
 	// be shadowed by slices cached by an earlier reader on the same inode.
-	fileSizes := make(map[*File]int64, len(reqs))
-	for _, r := range reqs {
+	// Fast single-file path avoids allocating a map for single-file batches (e.g. 4096x4K).
+	var (
+		firstFile *File
+		firstSize int64
+		fileSizes map[*File]int64
+	)
+	for i := range reqs {
+		r := &reqs[i]
 		if r.File == nil || r.File.fs != fs || r.Buf == nil || r.FileOff < 0 {
 			return nil, syscall.EINVAL
+		}
+		if firstFile == nil {
+			fileSize, eno := r.File.snapshotForDeviceRead(ctx)
+			if eno != 0 {
+				return nil, eno
+			}
+			firstFile = r.File
+			firstSize = fileSize
+			continue
+		}
+		if r.File == firstFile {
+			continue
+		}
+		if fileSizes == nil {
+			fileSizes = make(map[*File]int64, min(len(reqs), 64))
+			fileSizes[firstFile] = firstSize
 		}
 		if _, ok := fileSizes[r.File]; !ok {
 			fileSize, eno := r.File.snapshotForDeviceRead(ctx)
@@ -117,16 +230,95 @@ func (fs *FileSystem) PreadDeviceBatch(ctx meta.Context, reqs []DeviceFileReadRe
 	}
 
 	// Phase 2: Resolve chunk slices with per-batch deduplication after all flushes completed.
-	chunkSlices := make(map[batchChunkKey][]meta.Slice, min(len(reqs), 64))
-	sliceReqs := make([]chunk.DeviceReadReq, 0, len(reqs))
-	for i, r := range reqs {
-		n, eno := r.File.appendDeviceSliceReqs(ctx, r.Buf, r.DstOff, r.Len, r.FileOff, fileSizes[r.File], chunkSlices, &sliceReqs)
+	var chunkCache batchChunkCache
+
+	// When metadata open cache is disabled and a batch touches many distinct files/chunks,
+	// resolve distinct chunk slice tables concurrently to hide metadata round-trip latency.
+	if fs.conf != nil && fs.conf.Meta.OpenCache == 0 && len(fileSizes) >= 16 {
+		seen := make(map[batchChunkKey]struct{}, min(len(reqs), 256))
+		keys := make([]batchChunkKey, 0, min(len(reqs), 256))
+		for i := range reqs {
+			r := &reqs[i]
+			fsize := firstSize
+			if fileSizes != nil {
+				fsize = fileSizes[r.File]
+			}
+			if r.Len == 0 || r.FileOff >= fsize {
+				continue
+			}
+			want := r.Len
+			if avail := uint64(fsize - r.FileOff); want > avail {
+				want = avail
+			}
+			startChunk := uint32(uint64(r.FileOff) >> meta.ChunkBits)
+			endChunk := uint32((uint64(r.FileOff) + want - 1) >> meta.ChunkBits)
+			for ci := startChunk; ci <= endChunk; ci++ {
+				ck := batchChunkKey{inode: r.File.inode, indx: ci}
+				if _, ok := seen[ck]; !ok {
+					seen[ck] = struct{}{}
+					keys = append(keys, ck)
+				}
+			}
+		}
+		if len(keys) >= 16 {
+			type readRes struct {
+				cs  cachedChunkSlices
+				eno syscall.Errno
+			}
+			res := make([]readRes, len(keys))
+			workers := min(8, len(keys))
+			jobs := make(chan int, len(keys))
+			for idx := range keys {
+				jobs <- idx
+			}
+			close(jobs)
+			var wg sync.WaitGroup
+			for w := 0; w < workers; w++ {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					for idx := range jobs {
+						ck := keys[idx]
+						var sls []meta.Slice
+						eno := fs.m.Read(ctx, ck.inode, ck.indx, &sls)
+						if eno != 0 {
+							res[idx].eno = eno
+							continue
+						}
+						res[idx].cs = makeCachedChunkSlices(sls)
+					}
+				}()
+			}
+			wg.Wait()
+			chunkCache.m = make(map[batchChunkKey]cachedChunkSlices, len(keys))
+			for idx, r := range res {
+				if r.eno != 0 {
+					return nil, r.eno
+				}
+				chunkCache.m[keys[idx]] = r.cs
+			}
+		}
+	}
+
+	sliceReqsPtr := borrowDeviceSliceReqs(len(reqs))
+	defer releaseDeviceSliceReqs(sliceReqsPtr)
+	sliceReqs := *sliceReqsPtr
+
+	for i := range reqs {
+		r := &reqs[i]
+		fsize := firstSize
+		if fileSizes != nil {
+			fsize = fileSizes[r.File]
+		}
+		n, eno := r.File.appendDeviceSliceReqs(ctx, r.Buf, r.DstOff, r.Len, r.FileOff, fsize, &chunkCache, len(reqs), &sliceReqs)
 		if eno != 0 {
+			*sliceReqsPtr = sliceReqs
 			return nil, eno
 		}
 		counts[i] = n
 		totalBytes += n
 	}
+	*sliceReqsPtr = sliceReqs
 
 	if len(sliceReqs) > 0 {
 		if readErr := ds.ReadDeviceBatch(ctx, sliceReqs); readErr != nil {
@@ -164,7 +356,7 @@ func (f *File) PreadDevice(ctx meta.Context, buf *chunk.DeviceBuffer, dstOff, le
 	}
 
 	var sliceReqs []chunk.DeviceReadReq
-	n, eno = f.appendDeviceSliceReqs(ctx, buf, dstOff, length, fileOff, fileSize, nil, &sliceReqs)
+	n, eno = f.appendDeviceSliceReqs(ctx, buf, dstOff, length, fileOff, fileSize, nil, 0, &sliceReqs)
 	if eno != 0 {
 		return 0, eno
 	}
@@ -208,7 +400,7 @@ func (f *File) ReadDevice(ctx meta.Context, buf *chunk.DeviceBuffer, dstOff, len
 	}
 
 	var sliceReqs []chunk.DeviceReadReq
-	n, eno = f.appendDeviceSliceReqs(ctx, buf, dstOff, length, f.offset, fileSize, nil, &sliceReqs)
+	n, eno = f.appendDeviceSliceReqs(ctx, buf, dstOff, length, f.offset, fileSize, nil, 0, &sliceReqs)
 	if eno != 0 {
 		return 0, eno
 	}
@@ -246,7 +438,7 @@ func (f *File) snapshotForDeviceReadLocked(ctx meta.Context) (int64, syscall.Err
 	return f.info.Size(), 0
 }
 
-func (f *File) appendDeviceSliceReqs(ctx meta.Context, buf *chunk.DeviceBuffer, dstOff, length uint64, fileOff, fileSize int64, chunkSlices map[batchChunkKey][]meta.Slice, out *[]chunk.DeviceReadReq) (int64, syscall.Errno) {
+func (f *File) appendDeviceSliceReqs(ctx meta.Context, buf *chunk.DeviceBuffer, dstOff, length uint64, fileOff, fileSize int64, chunkCache *batchChunkCache, batchHint int, out *[]chunk.DeviceReadReq) (int64, syscall.Errno) {
 	if length == 0 || fileOff >= fileSize {
 		return 0, 0
 	}
@@ -266,27 +458,53 @@ func (f *File) appendDeviceSliceReqs(ctx meta.Context, buf *chunk.DeviceBuffer, 
 			chunkTake = rem
 		}
 
-		var slices []meta.Slice
-		if chunkSlices != nil {
+		var cs cachedChunkSlices
+		if chunkCache != nil {
 			ck := batchChunkKey{inode: f.inode, indx: chunkIdx}
-			if cached, ok := chunkSlices[ck]; ok {
-				slices = cached
+			if cached, ok := chunkCache.get(ck); ok {
+				cs = cached
 			} else {
+				var slices []meta.Slice
 				if eno := f.fs.m.Read(ctx, f.inode, chunkIdx, &slices); eno != 0 {
 					return 0, eno
 				}
-				chunkSlices[ck] = slices
+				cs = makeCachedChunkSlices(slices)
+				chunkCache.put(ck, cs, batchHint)
 			}
-		} else if eno := f.fs.m.Read(ctx, f.inode, chunkIdx, &slices); eno != 0 {
-			return 0, eno
+		} else {
+			var slices []meta.Slice
+			if eno := f.fs.m.Read(ctx, f.inode, chunkIdx, &slices); eno != 0 {
+				return 0, eno
+			}
+			cs.slices = slices
 		}
 
-		var pos uint32
-		var read uint64
+		slices := cs.slices
+		var (
+			pos      uint32
+			startIdx int
+			read     uint64
+		)
 		curOff := chunkOff
-		for i := range slices {
+		// Use O(log S) binary search on fragmented chunks (>8 slices) via cached prefix end-offsets.
+		if len(cs.ends) > 0 {
+			lo, hi := 0, len(cs.ends)
+			for lo < hi {
+				mid := int(uint(lo+hi) >> 1)
+				if cs.ends[mid] <= curOff {
+					lo = mid + 1
+				} else {
+					hi = mid
+				}
+			}
+			startIdx = lo
+			if startIdx > 0 {
+				pos = cs.ends[startIdx-1]
+			}
+		}
+		for i := startIdx; i < len(slices); i++ {
 			s := &slices[i]
-			if read < chunkTake && curOff < pos+s.Len {
+			if curOff < pos+s.Len {
 				take := uint64(pos + s.Len - curOff)
 				if take > chunkTake-read {
 					take = chunkTake - read
@@ -311,6 +529,9 @@ func (f *File) appendDeviceSliceReqs(ctx meta.Context, buf *chunk.DeviceBuffer, 
 				read += take
 				curOff += uint32(take)
 				curDst += take
+				if read >= chunkTake {
+					break
+				}
 			}
 			pos += s.Len
 		}

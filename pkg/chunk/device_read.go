@@ -17,10 +17,12 @@
 package chunk
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"sync"
 	"syscall"
 	"time"
@@ -73,6 +75,35 @@ type unalignedSeg struct {
 	isRMW bool // true for sub-ioUnit head/tail sector; false for ioUnit-aligned destination with unaligned slice offset
 }
 
+var alignedTaskPool = sync.Pool{
+	New: func() any {
+		s := make([]alignedBlockTask, 0, 256)
+		return &s
+	},
+}
+
+func borrowAlignedTasks(hint int) *[]alignedBlockTask {
+	p := alignedTaskPool.Get().(*[]alignedBlockTask)
+	if cap(*p) < hint {
+		*p = make([]alignedBlockTask, 0, hint)
+	} else {
+		*p = (*p)[:0]
+	}
+	return p
+}
+
+func releaseAlignedTasks(p *[]alignedBlockTask) {
+	if p == nil {
+		return
+	}
+	s := *p
+	if cap(s) > 16384 {
+		return
+	}
+	*p = s[:0]
+	alignedTaskPool.Put(p)
+}
+
 // ReadDeviceBatch transfers all requested slice ranges directly into registered device memory via xDS.
 // Aligned ranges execute on the zero-copy NVMe -> PCIe P2P DMA -> VRAM fast path; cache misses
 // stream from ObjectStorage into pooled xDS hugepage buffers -> NVMe cache -> P2P DMA concurrently.
@@ -87,10 +118,10 @@ func (store *cachedStore) ReadDeviceBatch(ctx context.Context, reqs []DeviceRead
 	}
 
 	ioUnit := xc.ioUnit
-	var (
-		alignedTasks []alignedBlockTask
-		unaligned    []unalignedSeg
-	)
+	alignedPtr := borrowAlignedTasks(len(reqs))
+	defer releaseAlignedTasks(alignedPtr)
+	alignedTasks := *alignedPtr
+	var unaligned []unalignedSeg
 
 	for _, req := range reqs {
 		if req.Len <= 0 {
@@ -177,6 +208,7 @@ func (store *cachedStore) ReadDeviceBatch(ctx context.Context, reqs []DeviceRead
 		}
 	}
 
+	*alignedPtr = alignedTasks
 	if len(alignedTasks) > 0 {
 		if err := store.execAlignedTasks(ctx, xc, alignedTasks); err != nil {
 			return err
@@ -252,10 +284,25 @@ func (store *cachedStore) appendAlignedTasks(req DeviceReadReq, ioUnit uint64, o
 
 func (store *cachedStore) execAlignedTasks(ctx context.Context, xc *xdsCache, tasks []alignedBlockTask) error {
 	start := time.Now()
-	pinned, hitOps, misses, hitCnt, hitByte := xc.pinBatch(tasks)
+	pinnedPtr, hitOpsPtr, misses, hitCnt, hitByte := xc.pinBatch(tasks)
+	var (
+		pinned []*xdsEntry
+		hitOps []xdsclient.IOOp
+	)
+	if pinnedPtr != nil {
+		pinned = *pinnedPtr
+	}
+	if hitOpsPtr != nil {
+		hitOps = *hitOpsPtr
+	}
 	defer func() {
-		if len(pinned) > 0 && !xc.client.HasUncompletedDMA() {
+		leaked := xc.client.HasUncompletedDMA()
+		if len(pinned) > 0 && !leaked {
 			xc.unpinAll(pinned)
+		}
+		if !leaked {
+			releaseXDSPinned(pinnedPtr)
+			releaseXDSIOOps(hitOpsPtr)
 		}
 	}()
 
@@ -657,7 +704,14 @@ func (store *cachedStore) downloadBlockInto(ctx context.Context, key string, cbu
 		return fmt.Errorf("get %s: %w", key, err)
 	}
 	if compressed {
-		res.n, err = store.compressor.Decompress(dst, rawBuf[:res.n])
+		sem := cbuf.cache.decompSem
+		if sem != nil {
+			sem <- struct{}{}
+			res.n, err = store.compressor.Decompress(dst, rawBuf[:res.n])
+			<-sem
+		} else {
+			res.n, err = store.compressor.Decompress(dst, rawBuf[:res.n])
+		}
 	}
 	if err != nil || res.n < blockLen {
 		return fmt.Errorf("read %s fully: %v (%d < %d) after %s", key, err, res.n, blockLen, used)
@@ -741,21 +795,546 @@ func (store *cachedStore) execUnalignedSegs(ctx context.Context, xc *xdsCache, s
 		}
 	}
 
-	// 3. Execute sub-sector RMW segments (small <= 4 KiB head/tail patches).
+	// 3. Execute sub-sector RMW segments (non-4K heads/tails) via zero-deadlock batched RMW.
+	if len(rmwSegs) > 0 {
+		if err := store.execRMWBatch(ctx, xc, rmwSegs); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+type xdsBlockSpec struct {
+	key      xdsBlockKey
+	objKey   string
+	blockLen int
+}
+
+// pinOrPopulateBlocks pins cached source blocks and concurrently downloads/populates any missing
+// blocks (Rank 1 -> 2 -> 4, releasing Rank 1 & 4 before returning with only Rank 2 pinned).
+func (store *cachedStore) pinOrPopulateBlocks(ctx context.Context, xc *xdsCache, blks []xdsBlockSpec) ([]*xdsEntry, error) {
+	pinned := make([]*xdsEntry, len(blks))
+	var missIdx []int
+	for i, b := range blks {
+		if e := xc.pin(b.key); e != nil {
+			store.cacheHits.Add(1)
+			store.cacheHitBytes.Add(float64(b.blockLen))
+			pinned[i] = e
+		} else {
+			store.cacheMiss.Add(1)
+			store.cacheMissBytes.Add(float64(b.blockLen))
+			missIdx = append(missIdx, i)
+		}
+	}
+	if len(missIdx) == 0 {
+		return pinned, nil
+	}
+	if len(missIdx) == 1 {
+		idx := missIdx[0]
+		b := blks[idx]
+		e, err := store.populateXDSBlock(ctx, xc, b.key, b.objKey, b.blockLen)
+		if err != nil {
+			if !xc.client.HasUncompletedDMA() {
+				xc.unpinAll(pinned)
+			}
+			return nil, err
+		}
+		pinned[idx] = e
+		return pinned, nil
+	}
+
+	maxW := min(store.conf.MaxDownload, xc.cpuPoolCap)
+	if maxW < 1 {
+		maxW = 1
+	}
+	workers := min(len(missIdx), maxW)
+	workCtx, cancelWork := context.WithCancel(ctx)
+	defer cancelWork()
+
+	var (
+		wg       sync.WaitGroup
+		errMu    sync.Mutex
+		firstErr error
+	)
+	jobs := make(chan int, len(missIdx))
+	for _, idx := range missIdx {
+		jobs <- idx
+	}
+	close(jobs)
+
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for idx := range jobs {
+				if workCtx.Err() != nil {
+					return
+				}
+				b := blks[idx]
+				e, err := store.populateXDSBlock(workCtx, xc, b.key, b.objKey, b.blockLen)
+				if err != nil {
+					errMu.Lock()
+					if firstErr == nil {
+						firstErr = err
+					}
+					errMu.Unlock()
+					cancelWork()
+					return
+				}
+				pinned[idx] = e
+			}
+		}()
+	}
+	wg.Wait()
+	if firstErr != nil {
+		if !xc.client.HasUncompletedDMA() {
+			xc.unpinAll(pinned)
+		}
+		return nil, firstErr
+	}
+	return pinned, nil
+}
+
+type rmwPatch struct {
+	inSec    uint64
+	length   int
+	sliceID  uint64
+	sliceLen int
+	sliceOff int
+}
+
+// execRMWBatch merges sub-sector RMW patches targeting the same ioUnit VRAM sector (skipping
+// VRAM read-back whenever patches cover the full sector) and packs up to slotSize/(2*ioUnit)
+// sectors into 1 stagingSlot + 1 hugepage CPU buffer (4 batched ExecOps total, deadlock-free).
+func (store *cachedStore) execRMWBatch(ctx context.Context, xc *xdsCache, rmwSegs []DeviceReadReq) error {
+	ioUnit := xc.ioUnit
+	halfSectors := int(xc.slotSize / (2 * ioUnit))
+	if halfSectors < 2 {
+		// Degenerate tiny blockSize (< 4*ioUnit): safe 1-by-1 fallback.
+		return store.execRMWSerial(ctx, xc, rmwSegs)
+	}
+	halfBytes := uint64(halfSectors) * ioUnit
+
+	type sectorKey struct {
+		dst     *DeviceBuffer
+		secBase uint64
+	}
+	type rmwSector struct {
+		dst     *DeviceBuffer
+		secBase uint64
+		patches []rmwPatch
+		fullCov bool
+	}
+
+	// 1. Split any multi-sector RMW segments and group patches by target (dst, secBase),
+	//    preserving exact per-sector input order for overwrite semantics.
+	secIdx := make(map[sectorKey]int, len(rmwSegs))
+	sectors := make([]rmwSector, 0, len(rmwSegs))
+	for _, req := range rmwSegs {
+		for off := 0; off < req.Len; {
+			curDst := req.DstOff + uint64(off)
+			secBase := alignDownU64(curDst, ioUnit)
+			inSec := curDst - secBase
+			take := min(req.Len-off, int(ioUnit-inSec))
+			sk := sectorKey{dst: req.Dst, secBase: secBase}
+			idx, ok := secIdx[sk]
+			if !ok {
+				idx = len(sectors)
+				secIdx[sk] = idx
+				sectors = append(sectors, rmwSector{dst: req.Dst, secBase: secBase})
+			}
+			sectors[idx].patches = append(sectors[idx].patches, rmwPatch{
+				inSec:    inSec,
+				length:   take,
+				sliceID:  req.SliceID,
+				sliceLen: req.SliceLen,
+				sliceOff: req.SliceOff + off,
+			})
+			off += take
+		}
+	}
+
+	// Determine full-sector coverage so fully overwritten sectors skip VRAM->staging->CPU readback.
+	type span struct{ start, end uint64 }
+	var spans []span
+	for i := range sectors {
+		ps := sectors[i].patches
+		if len(ps) == 1 {
+			sectors[i].fullCov = ps[0].inSec == 0 && uint64(ps[0].length) == ioUnit
+			continue
+		}
+		spans = spans[:0]
+		for _, p := range ps {
+			spans = append(spans, span{start: p.inSec, end: p.inSec + uint64(p.length)})
+		}
+		slices.SortFunc(spans, func(a, b span) int { return cmp.Compare(a.start, b.start) })
+		var cov uint64
+		for _, sp := range spans {
+			if sp.start > cov {
+				break
+			}
+			if sp.end > cov {
+				cov = sp.end
+			}
+		}
+		sectors[i].fullCov = cov >= ioUnit
+	}
+
+	// 2. Process sectors in waves fitting target sectors + unique source sectors inside 1 cbuf.
+	type srcSecKey struct {
+		blk    xdsBlockKey
+		secOff uint64
+	}
+	type srcSecSpec struct {
+		blkIdx int
+		secOff uint64
+	}
+	type patchSrcPart struct {
+		srcSecIdx int
+		inSrcOff  int
+		dstDelta  int
+		length    int
+	}
+	const maxRMWBlocks = 64
+
+	for pos := 0; pos < len(sectors); {
+		blkIdx := make(map[xdsBlockKey]int, 16)
+		var blks []xdsBlockSpec
+		srcIdx := make(map[srcSecKey]int, 32)
+		var srcSecs []srcSecSpec
+
+		waveStart := pos
+		for pos < len(sectors) && pos-waveStart < halfSectors {
+			sec := &sectors[pos]
+			// Count incremental blocks & source sectors required by this target sector.
+			var newBlks []xdsBlockSpec
+			var newSrcs []srcSecKey
+			for _, p := range sec.patches {
+				if p.sliceID == 0 {
+					continue
+				}
+				s := sliceForRead(p.sliceID, p.sliceLen, store)
+				got := 0
+				for got < p.length {
+					off := p.sliceOff + got
+					indx := s.index(off)
+					boff := off % store.conf.BlockSize
+					bsize := s.blockSize(indx)
+					take := min(p.length-got, bsize-boff)
+					bk := xdsBlockKey{sliceID: p.sliceID, indx: uint32(indx)}
+					if _, ok := blkIdx[bk]; !ok {
+						found := false
+						for _, nb := range newBlks {
+							if nb.key == bk {
+								found = true
+								break
+							}
+						}
+						if !found {
+							newBlks = append(newBlks, xdsBlockSpec{key: bk, objKey: s.key(indx), blockLen: bsize})
+						}
+					}
+					aStart := alignDownU64(uint64(boff), ioUnit)
+					aEnd := alignUpU64(uint64(boff+take), ioUnit)
+					for so := aStart; so < aEnd; so += ioUnit {
+						ssk := srcSecKey{blk: bk, secOff: so}
+						if _, ok := srcIdx[ssk]; !ok {
+							found := false
+							for _, ns := range newSrcs {
+								if ns == ssk {
+									found = true
+									break
+								}
+							}
+							if !found {
+								newSrcs = append(newSrcs, ssk)
+							}
+						}
+					}
+					got += take
+				}
+			}
+			if pos > waveStart && (len(srcSecs)+len(newSrcs) > halfSectors || len(blks)+len(newBlks) > maxRMWBlocks) {
+				break
+			}
+			if len(srcSecs)+len(newSrcs) > halfSectors {
+				// Single sector exceeds halfSectors (only possible with >halfSectors distinct fragments in 1 4K sector).
+				if err := store.execRMWSerialSector(ctx, xc, sec.dst, sec.secBase, sec.patches); err != nil {
+					return err
+				}
+				pos++
+				waveStart = pos
+				continue
+			}
+			for _, nb := range newBlks {
+				blkIdx[nb.key] = len(blks)
+				blks = append(blks, nb)
+			}
+			for _, ns := range newSrcs {
+				srcIdx[ns] = len(srcSecs)
+				srcSecs = append(srcSecs, srcSecSpec{blkIdx: blkIdx[ns.blk], secOff: ns.secOff})
+			}
+			pos++
+		}
+		if pos == waveStart {
+			continue
+		}
+		wave := sectors[waveStart:pos]
+
+		// Reserve global waveBudget when pinning >=2 blocks (fall back to serial RMW if saturated).
+		var waveGrant int
+		if len(blks) >= 2 {
+			waveGrant = xc.tryAcquireWaveBudget(len(blks))
+			if waveGrant < len(blks) {
+				if waveGrant > 0 {
+					xc.releaseWaveBudget(waveGrant)
+				}
+				for i := range wave {
+					if err := store.execRMWSerialSector(ctx, xc, wave[i].dst, wave[i].secBase, wave[i].patches); err != nil {
+						return err
+					}
+				}
+				continue
+			}
+		}
+
+		// Step A (Rank 1 -> 2): Pin or concurrently populate all source blocks.
+		pinned, err := store.pinOrPopulateBlocks(ctx, xc, blks)
+		if err != nil {
+			xc.releaseWaveBudget(waveGrant)
+			return err
+		}
+
+		// Step B (Rank 3): Acquire 1 stagingSlot.
+		st, err := xc.acquireStagingSlot(ctx)
+		if err != nil {
+			xc.unpinAll(pinned)
+			xc.releaseWaveBudget(waveGrant)
+			return err
+		}
+
+		// Step C (Rank 4): Acquire 1 hugepage cbuf.
+		cbuf, err := xc.acquireCPUBuf(ctx)
+		if err != nil {
+			xc.releaseStagingSlot(st)
+			xc.unpinAll(pinned)
+			xc.releaseWaveBudget(waveGrant)
+			return err
+		}
+
+		cleanup := func(quarantineBuf, quarantineSlot, keepPins bool) {
+			if !keepPins && len(pinned) > 0 {
+				xc.unpinAll(pinned)
+				pinned = nil
+			}
+			if cbuf != nil {
+				if quarantineBuf {
+					cbuf.quarantine()
+				}
+				cbuf.release()
+				cbuf = nil
+			}
+			if !quarantineSlot && st.blob != 0 {
+				xc.releaseStagingSlot(st)
+				st = xdsStagingSlot{}
+			}
+			if waveGrant > 0 {
+				xc.releaseWaveBudget(waveGrant)
+				waveGrant = 0
+			}
+		}
+
+		// Partition wave so partial sectors occupy [0..partialCnt) and full-coverage sectors [partialCnt..M).
+		order := make([]int, 0, len(wave))
+		partialCnt := 0
+		for i := range wave {
+			if !wave[i].fullCov {
+				order = append(order, i)
+				partialCnt++
+			}
+		}
+		for i := range wave {
+			if wave[i].fullCov {
+				order = append(order, i)
+			}
+		}
+		m := len(order)
+
+		// ExecOps #1: Copy all partial VRAM sectors -> staging[0 .. partialCnt*ioUnit).
+		if partialCnt > 0 {
+			vramSaveOps := make([]xdsclient.IOOp, partialCnt)
+			for j := 0; j < partialCnt; j++ {
+				sec := &wave[order[j]]
+				vramSaveOps[j] = xdsclient.IOOp{
+					Kind:         xdsclient.OpWrite,
+					BlobHandle:   st.blob,
+					BlobOffset:   st.off + uint64(j)*ioUnit,
+					BufferRef:    sec.dst.Ref,
+					BufferOffset: sec.secBase,
+					Size:         ioUnit,
+				}
+			}
+			if err := xc.client.ExecOps(vramSaveOps, xc.ioTimeout); err != nil {
+				q := xc.client.HasUncompletedDMA()
+				cleanup(false, q, q)
+				return err
+			}
+		}
+
+		// ExecOps #2: Read staging partial sectors -> cbuf[0..P*ioUnit) AND all unique source
+		// sectors -> cbuf[halfBytes..] in ONE single batched NVMe->CPU ExecOps.
+		readOps := make([]xdsclient.IOOp, 0, 1+len(srcSecs))
+		if partialCnt > 0 {
+			readOps = append(readOps, xdsclient.IOOp{
+				Kind:         xdsclient.OpRead,
+				BlobHandle:   st.blob,
+				BlobOffset:   st.off,
+				BufferRef:    cbuf.buf.Ref,
+				BufferOffset: 0,
+				Size:         uint64(partialCnt) * ioUnit,
+			})
+		}
+		for sIdx, ss := range srcSecs {
+			e := pinned[ss.blkIdx]
+			readOps = appendCoalescedReadOp(
+				readOps, xc.slotSize, e.blobHandle, e.blobOff+ss.secOff, ioUnit,
+				cbuf.buf.Ref, halfBytes+uint64(sIdx)*ioUnit,
+			)
+		}
+		if len(readOps) > 0 {
+			if err := xc.client.ExecOps(readOps, xc.ioTimeout); err != nil {
+				q := xc.client.HasUncompletedDMA()
+				cleanup(q, q, q)
+				return err
+			}
+		}
+		// Source reads completed: unpin source entries immediately (Rank 2 released).
+		xc.unpinAll(pinned)
+		pinned = nil
+
+		// CPU Patch step: apply all patches in original input order into cbuf[0..M*ioUnit).
+		var parts []patchSrcPart
+		for j := 0; j < m; j++ {
+			sec := &wave[order[j]]
+			secBaseInBuf := uint64(j) * ioUnit
+			for _, p := range sec.patches {
+				if p.sliceID == 0 {
+					clear(cbuf.buf.Data[secBaseInBuf+p.inSec : secBaseInBuf+p.inSec+uint64(p.length)])
+					continue
+				}
+				parts = parts[:0]
+				s := sliceForRead(p.sliceID, p.sliceLen, store)
+				got := 0
+				for got < p.length {
+					off := p.sliceOff + got
+					indx := s.index(off)
+					boff := off % store.conf.BlockSize
+					bsize := s.blockSize(indx)
+					take := min(p.length-got, bsize-boff)
+					bk := xdsBlockKey{sliceID: p.sliceID, indx: uint32(indx)}
+					inBlock := 0
+					for inBlock < take {
+						curBoff := uint64(boff + inBlock)
+						so := alignDownU64(curBoff, ioUnit)
+						inSec := int(curBoff - so)
+						step := min(take-inBlock, int(ioUnit)-inSec)
+						parts = append(parts, patchSrcPart{
+							srcSecIdx: srcIdx[srcSecKey{blk: bk, secOff: so}],
+							inSrcOff:  inSec,
+							dstDelta:  got + inBlock,
+							length:    step,
+						})
+						inBlock += step
+					}
+					got += take
+				}
+				for _, pt := range parts {
+					srcStart := halfBytes + uint64(pt.srcSecIdx)*ioUnit + uint64(pt.inSrcOff)
+					dstStart := secBaseInBuf + p.inSec + uint64(pt.dstDelta)
+					copy(cbuf.buf.Data[dstStart:dstStart+uint64(pt.length)], cbuf.buf.Data[srcStart:srcStart+uint64(pt.length)])
+				}
+			}
+		}
+
+		// ExecOps #3: Write all M patched sectors from cbuf -> staging in 1 contiguous OpWrite.
+		if err := xc.client.ExecOps([]xdsclient.IOOp{{
+			Kind:         xdsclient.OpWrite,
+			BlobHandle:   st.blob,
+			BlobOffset:   st.off,
+			BufferRef:    cbuf.buf.Ref,
+			BufferOffset: 0,
+			Size:         uint64(m) * ioUnit,
+		}}, xc.ioTimeout); err != nil {
+			q := xc.client.HasUncompletedDMA()
+			cleanup(q, q, true)
+			return err
+		}
+		// Release CPU hugepage buffer before final P2P DMA (Rank 4 released).
+		cbuf.release()
+		cbuf = nil
+
+		// ExecOps #4: Coalesced P2P DMA from staging[0..M*ioUnit) -> target VRAM sectors
+		// (contiguous staging offsets auto-coalesce into OpRead / OpReadV!).
+		p2pOps := make([]xdsclient.IOOp, 0, m)
+		for j := 0; j < m; j++ {
+			sec := &wave[order[j]]
+			p2pOps = appendCoalescedReadOp(
+				p2pOps, xc.slotSize, st.blob, st.off+uint64(j)*ioUnit, ioUnit,
+				sec.dst.Ref, sec.secBase,
+			)
+		}
+		if err := xc.client.ExecOps(p2pOps, xc.ioTimeout); err != nil {
+			q := xc.client.HasUncompletedDMA()
+			cleanup(false, q, true)
+			return err
+		}
+
+		cleanup(false, false, true)
+	}
+	return nil
+}
+
+func (store *cachedStore) execRMWSerialSector(ctx context.Context, xc *xdsCache, dst *DeviceBuffer, secBase uint64, patches []rmwPatch) error {
+	var rmwBuf []byte
+	for _, p := range patches {
+		if cap(rmwBuf) < p.length {
+			rmwBuf = make([]byte, p.length)
+		} else {
+			rmwBuf = rmwBuf[:p.length]
+		}
+		if p.sliceID == 0 {
+			clear(rmwBuf)
+		} else if err := store.readSliceToBuf(ctx, xc, p.sliceID, p.sliceLen, p.sliceOff, rmwBuf); err != nil {
+			return err
+		}
+		if err := xc.writeDeviceSubSectorRMW(ctx, dst, secBase+p.inSec, rmwBuf); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (store *cachedStore) execRMWSerial(ctx context.Context, xc *xdsCache, rmwSegs []DeviceReadReq) error {
 	var rmwBuf []byte
 	for _, req := range rmwSegs {
-		if cap(rmwBuf) < req.Len {
-			rmwBuf = make([]byte, req.Len)
-		} else {
-			rmwBuf = rmwBuf[:req.Len]
-		}
-		if req.SliceID == 0 {
-			clear(rmwBuf)
-		} else if err := store.readSliceToBuf(ctx, xc, req.SliceID, req.SliceLen, req.SliceOff, rmwBuf); err != nil {
-			return err
-		}
-		if err := xc.writeDeviceSubSectorRMW(ctx, req.Dst, req.DstOff, rmwBuf); err != nil {
-			return err
+		for off := 0; off < req.Len; {
+			curDst := req.DstOff + uint64(off)
+			inSec := curDst - alignDownU64(curDst, xc.ioUnit)
+			take := min(req.Len-off, int(xc.ioUnit-inSec))
+			if cap(rmwBuf) < take {
+				rmwBuf = make([]byte, take)
+			} else {
+				rmwBuf = rmwBuf[:take]
+			}
+			if req.SliceID == 0 {
+				clear(rmwBuf)
+			} else if err := store.readSliceToBuf(ctx, xc, req.SliceID, req.SliceLen, req.SliceOff+off, rmwBuf); err != nil {
+				return err
+			}
+			if err := xc.writeDeviceSubSectorRMW(ctx, req.Dst, curDst, rmwBuf); err != nil {
+				return err
+			}
+			off += take
 		}
 	}
 	return nil
@@ -770,13 +1349,8 @@ func (store *cachedStore) execUnalignedPiecesBatched(ctx context.Context, xc *xd
 		wantPieces := min(len(pieces)-pos, maxWave)
 
 		// Collect unique source blocks referenced by this wave (at most 2 blocks per piece).
-		type blkSpec struct {
-			key      xdsBlockKey
-			objKey   string
-			blockLen int
-		}
 		blkIdx := make(map[xdsBlockKey]int, wantPieces*2)
-		var blks []blkSpec
+		var blks []xdsBlockSpec
 		addBlocks := func(p unalignedPiece) {
 			if p.sliceID == 0 {
 				return
@@ -788,7 +1362,7 @@ func (store *cachedStore) execUnalignedPiecesBatched(ctx context.Context, xc *xd
 				bk := xdsBlockKey{sliceID: p.sliceID, indx: uint32(idx)}
 				if _, ok := blkIdx[bk]; !ok {
 					blkIdx[bk] = len(blks)
-					blks = append(blks, blkSpec{
+					blks = append(blks, xdsBlockSpec{
 						key:      bk,
 						objKey:   s.key(idx),
 						blockLen: s.blockSize(idx),
@@ -825,28 +1399,9 @@ func (store *cachedStore) execUnalignedPiecesBatched(ctx context.Context, xc *xd
 			}
 		}
 
-		// Pre-step (Rank 1 -> 2): Pin or populate all unique source blocks for this wave.
-		pinned := make([]*xdsEntry, len(blks))
-		var pinErr error
-		for i, b := range blks {
-			e := xc.pin(b.key)
-			if e != nil {
-				store.cacheHits.Add(1)
-				store.cacheHitBytes.Add(float64(b.blockLen))
-			} else {
-				store.cacheMiss.Add(1)
-				store.cacheMissBytes.Add(float64(b.blockLen))
-				e, pinErr = store.populateXDSBlock(ctx, xc, b.key, b.objKey, b.blockLen)
-				if pinErr != nil {
-					break
-				}
-			}
-			pinned[i] = e
-		}
+		// Pre-step (Rank 1 -> 2): Pin cached blocks and concurrently populate any misses.
+		pinned, pinErr := store.pinOrPopulateBlocks(ctx, xc, blks)
 		if pinErr != nil {
-			if !xc.client.HasUncompletedDMA() {
-				xc.unpinAll(pinned)
-			}
 			xc.releaseWaveBudget(waveGrant)
 			return pinErr
 		}
