@@ -72,25 +72,10 @@ func (s *rSlice) blockSize(indx int) int {
 }
 
 func (s *rSlice) key(indx int) string {
-	var buf [64]byte
-	b := append(buf[:0], "chunks/"...)
 	if s.store.conf.HashPrefix {
-		const hexDigits = "0123456789ABCDEF"
-		h := s.id % 256
-		b = append(b, hexDigits[h>>4], hexDigits[h&0x0F], '/')
-		b = strconv.AppendUint(b, s.id/1000/1000, 10)
-	} else {
-		b = strconv.AppendUint(b, s.id/1000/1000, 10)
-		b = append(b, '/')
-		b = strconv.AppendUint(b, s.id/1000, 10)
+		return fmt.Sprintf("chunks/%02X/%v/%v_%v_%v", s.id%256, s.id/1000/1000, s.id, indx, s.blockSize(indx))
 	}
-	b = append(b, '/')
-	b = strconv.AppendUint(b, s.id, 10)
-	b = append(b, '_')
-	b = strconv.AppendInt(b, int64(indx), 10)
-	b = append(b, '_')
-	b = strconv.AppendInt(b, int64(s.blockSize(indx)), 10)
-	return string(b)
+	return fmt.Sprintf("chunks/%v/%v/%v_%v_%v", s.id/1000/1000, s.id/1000, s.id, indx, s.blockSize(indx))
 }
 
 func (s *rSlice) index(off int) int {

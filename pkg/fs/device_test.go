@@ -180,9 +180,15 @@ func TestDeviceReadMultiChunkSparseDirtyFlushAndBatch(t *testing.T) {
 	ctx := meta.NewContext(1, 0, []uint32{0})
 
 	// 1. Multi-chunk file (> 64 MiB ChunkSize) with sparse hole in the middle and unaligned tail.
+	// Create() returns a readable+writable handle so SDK modes like Python "w+b"/"x+b" can pread_device.
 	f1, eno := jfs.Create(ctx, "/multi.bin", 0666, 022)
 	if eno != 0 {
 		t.Fatalf("create /multi.bin: %s", eno)
+	}
+	vram, ptr := devStore.allocVRAM(256 << 10)
+	buf, eno := jfs.RegisterDeviceBuffer(ptr, uint64(len(vram)))
+	if eno != 0 {
+		t.Fatalf("RegisterDeviceBuffer: %s", eno)
 	}
 	partA := make([]byte, 128<<10)
 	partB := make([]byte, (96<<10)+123)
@@ -200,11 +206,6 @@ func TestDeviceReadMultiChunkSparseDirtyFlushAndBatch(t *testing.T) {
 	}
 
 	// Verify dirty-write flush on PreadDevice BEFORE closing f1!
-	vram, ptr := devStore.allocVRAM(256 << 10)
-	buf, eno := jfs.RegisterDeviceBuffer(ptr, uint64(len(vram)))
-	if eno != 0 {
-		t.Fatalf("RegisterDeviceBuffer: %s", eno)
-	}
 
 	// Read window spanning [crossOff - 16 KiB, crossOff + len(partB) + 4096) -> clamps at EOF!
 	readStart := crossOff - (16 << 10)
@@ -396,10 +397,10 @@ func TestDeviceReadMultiChunkSparseDirtyFlushAndBatch(t *testing.T) {
 	}
 }
 
-func TestDeviceBatchFragmentedBinarySearchAndParallelColdMeta(t *testing.T) {
+func TestDeviceBatchFragmentedBinarySearchAndMultiFile(t *testing.T) {
 	jfs, devStore := createTestDeviceFS(t)
 	defer jfs.Close()
-	jfs.conf.Meta.OpenCache = 0 // exercise parallel m.Read prefetch path on >=16 distinct files
+	jfs.conf.Meta.OpenCache = 0 // verify cold meta path with OpenCache disabled
 	ctx := meta.NewContext(1, 0, []uint32{0})
 
 	// 1. Create a fragmented file with 32 flushed 8 KiB slices (>8 threshold for O(log S) lookup).
@@ -489,7 +490,7 @@ func TestDeviceBatchFragmentedBinarySearchAndParallelColdMeta(t *testing.T) {
 		dstPos += tc.len
 	}
 
-	// 2. 20 distinct files with OpenCache=0 exercises parallel m.Read prefetch path.
+	// 2. 20 distinct files with OpenCache=0 exercises multi-file cold meta resolution.
 	const nFiles = 20
 	files := make([]*File, nFiles)
 	multiReqs := make([]DeviceFileReadReq, nFiles)

@@ -279,30 +279,6 @@ func dataCacheFlags() []cli.Flag {
 			Value: "0s",
 			Usage: "cached blocks not accessed for longer than this option will be automatically evicted (0 means never)",
 		},
-		&cli.StringFlag{
-			Name:  "xds-service",
-			Usage: "xDS service name for bypass NVMe-to-device P2P cache",
-		},
-		&cli.StringFlag{
-			Name:  "xds-cache-size",
-			Value: "0",
-			Usage: "size limit of xDS bypass cache in MiB (0 means full xds_service capacity)",
-		},
-		&cli.IntFlag{
-			Name:  "xds-rank",
-			Value: 0,
-			Usage: "xDS client rank ID for multi-process queue isolation",
-		},
-		&cli.IntFlag{
-			Name:  "xds-world-size",
-			Value: 1,
-			Usage: "xDS total number of client ranks sharing the service",
-		},
-		&cli.IntFlag{
-			Name:  "xds-queue-depth",
-			Value: 64,
-			Usage: "xDS in-flight I/O queue depth per client",
-		},
 	})
 }
 

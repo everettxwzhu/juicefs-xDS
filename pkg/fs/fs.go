@@ -1269,6 +1269,7 @@ func (fs *FileSystem) Create(ctx meta.Context, p string, mode uint16, umask uint
 		fi := AttrToFileInfo(inode, attr)
 		fi.name = nd.name
 		f = &File{}
+		// Newly created handles serve both write-only and read-write (e.g. Python "w+b"/"x+b") SDK opens.
 		f.flags = vfs.MODE_MASK_R | vfs.MODE_MASK_W
 		f.path = p
 		f.inode = fi.inode

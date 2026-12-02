@@ -1402,12 +1402,12 @@ func TestXDSFaultWakesBlockedSlotAndCPUBufWaiters(t *testing.T) {
 //     falls back gracefully to W=1 streaming with zero deadlocks and exact data integrity.
 func TestXDSColdMissTwoPhaseWaveAndHighConcurrency(t *testing.T) {
 	const blockSize = 64 << 10
-	// 4 blobs * 16 slots = 64 total slots -> stagingCap=4, reserved=5, dataSlots=59, waveBudget=29.
+	// 4 blobs * 16 slots = 64 total slots -> reserved=2, dataSlots=62, waveBudget=31.
 	store, tr := newTestXDSCachedStore(t, "none", blockSize, 1024<<10, 4)
 	defer store.Close()
 
-	if store.xds.stagingCap != 4 || store.xds.waveBudget < 20 {
-		t.Fatalf("unexpected stagingCap=%d waveBudget=%d", store.xds.stagingCap, store.xds.waveBudget)
+	if store.xds.waveBudget != 31 {
+		t.Fatalf("unexpected waveBudget=%d want=31", store.xds.waveBudget)
 	}
 
 	const numBlocks = 16
@@ -1494,12 +1494,12 @@ func TestXDSColdMissTwoPhaseWaveAndHighConcurrency(t *testing.T) {
 	}
 }
 
-// TestXDSUnalignedMultiSlotWaveBatchedStaging verifies Optimization #1 Layer A:
-// Coalesced, cross-block, multi-slot wave-batched unaligned staging (including non-4K safetensors
-// offsets and head/tail RMW sentinels) with zero data corruption and exact sentinel preservation.
-func TestXDSUnalignedMultiSlotWaveBatchedStaging(t *testing.T) {
+// TestXDSUnalignedZeroGCStagingAndSentinels verifies coalesced, cross-block, zero-GC
+// single-slot unaligned staging (including non-4K safetensors offsets and head/tail RMW sentinels)
+// with zero data corruption and exact sentinel preservation.
+func TestXDSUnalignedZeroGCStagingAndSentinels(t *testing.T) {
 	const blockSize = 64 << 10
-	// 4 blobs * 16 slots = 64 slots -> stagingCap = 4.
+	// 4 blobs * 16 slots = 64 slots -> 2 reserved (zero + staging), 62 data slots.
 	store, tr := newTestXDSCachedStore(t, "none", blockSize, 1024<<10, 4)
 	defer store.Close()
 
