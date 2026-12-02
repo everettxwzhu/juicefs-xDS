@@ -78,6 +78,14 @@ class DeviceReadReq(Structure):
         ('bytes_read', c_int64),
     ]
 
+_DEV_READ_REQ_STRUCT = struct.Struct('@iqQQQq')
+_DEV_READ_REQ_SIZE = _DEV_READ_REQ_STRUCT.size
+_DEV_READ_REQ_PACK_INTO = _DEV_READ_REQ_STRUCT.pack_into
+_DEV_READ_REQ_PTR = POINTER(DeviceReadReq)
+assert _DEV_READ_REQ_SIZE == sizeof(DeviceReadReq) and DeviceReadReq.bytes_read.offset == 40
+_BATCH_TLS = threading.local()
+_BATCH_TLS_MAX_BYTES = 4 << 20
+
 def _extract_device_memory(obj, size=None):
     """Extract (dev_ptr, byte_size) via duck-typing without importing any vendor accelerator SDK."""
     if isinstance(obj, int):
@@ -256,6 +264,7 @@ class JuiceFSLib(object):
         elif n.startswith("jfs"):
             fn.restype = c_int32
             fn.errcheck = check_error
+        setattr(self, n, fn)
         return fn
 
 class Client(object):
@@ -678,49 +687,80 @@ class Client(object):
         Callers must ensure no conflicting accelerator kernels access the destination ranges
         before submission and consume the destination only after this call returns.
         """
-        req_list = list(reqs)
-        if not req_list:
+        req_list = reqs if isinstance(reqs, (list, tuple)) else list(reqs)
+        n = len(req_list)
+        if n == 0:
             return []
-        arr = (DeviceReadReq * len(req_list))()
-        for i, item in enumerate(req_list):
-            fobj, file_off, dev_buf, buf_off, length = item
-            if isinstance(fobj, File):
-                raw_f = fobj._file
-                raw_f._check_closed()
-                if not raw_f.readable():
-                    raise io.UnsupportedOperation('not readable')
-                if raw_f._client is not None and raw_f._client is not self:
-                    raise ValueError('file belongs to a different Client')
-                if raw_f.writable():
-                    fobj.io.flush()
-                fd = raw_f.fd
-            elif isinstance(fobj, _File):
-                fobj._check_closed()
-                if not fobj.readable():
-                    raise io.UnsupportedOperation('not readable')
-                if fobj._client is not None and fobj._client is not self:
-                    raise ValueError('file belongs to a different Client')
-                fd = fobj.fd
+
+        req_sz = _DEV_READ_REQ_SIZE
+        need = n * req_sz
+        buf = getattr(_BATCH_TLS, 'buf', None)
+        if buf is None or len(buf) < need:
+            buf = bytearray(need)
+            if need <= _BATCH_TLS_MAX_BYTES:
+                _BATCH_TLS.buf = buf
+
+        pack_into = _DEV_READ_REQ_PACK_INTO
+        last_fobj = None
+        last_fd = 0
+        last_buf = None
+        last_handle = 0
+        flushed_files = None
+        off = 0
+
+        for fobj, file_off, dev_buf, buf_off, length in req_list:
+            if fobj is last_fobj:
+                fd = last_fd
             else:
-                fd = int(fobj)
-            if isinstance(dev_buf, DeviceBuffer):
-                if dev_buf.closed:
-                    raise ValueError('device buffer is closed')
-                if dev_buf._client is not self:
-                    raise ValueError('device buffer belongs to a different Client')
-                handle = dev_buf.handle
+                if isinstance(fobj, File):
+                    raw_f = fobj._file
+                    raw_f._check_closed()
+                    if not raw_f.readable():
+                        raise io.UnsupportedOperation('not readable')
+                    if raw_f._client is not None and raw_f._client is not self:
+                        raise ValueError('file belongs to a different Client')
+                    if raw_f.writable() and fobj.raw_io is not raw_f:
+                        if flushed_files is None:
+                            flushed_files = set()
+                        fid = id(fobj)
+                        if fid not in flushed_files:
+                            fobj.io.flush()
+                            flushed_files.add(fid)
+                    fd = raw_f.fd
+                elif isinstance(fobj, _File):
+                    fobj._check_closed()
+                    if not fobj.readable():
+                        raise io.UnsupportedOperation('not readable')
+                    if fobj._client is not None and fobj._client is not self:
+                        raise ValueError('file belongs to a different Client')
+                    fd = fobj.fd
+                else:
+                    fd = int(fobj)
+                last_fobj = fobj
+                last_fd = fd
+
+            if dev_buf is last_buf:
+                handle = last_handle
             else:
-                handle = int(dev_buf)
-            if int(file_off) < 0 or int(buf_off) < 0 or int(length) < 0:
+                if isinstance(dev_buf, DeviceBuffer):
+                    if dev_buf.closed:
+                        raise ValueError('device buffer is closed')
+                    if dev_buf._client is not self:
+                        raise ValueError('device buffer belongs to a different Client')
+                    handle = dev_buf.handle
+                else:
+                    handle = int(dev_buf)
+                last_buf = dev_buf
+                last_handle = handle
+
+            if file_off < 0 or buf_off < 0 or length < 0:
                 raise ValueError('length, buf_offset, and file_offset must be non-negative')
-            arr[i].fd = fd
-            arr[i].file_offset = int(file_off)
-            arr[i].buf_handle = handle
-            arr[i].buf_offset = int(buf_off)
-            arr[i].length = int(length)
-            arr[i].bytes_read = 0
-        self.lib.jfs_pread_device_batch(c_int64(_tid()), c_int64(self.h), arr, c_int32(len(req_list)))
-        return [arr[i].bytes_read for i in range(len(req_list))]
+            pack_into(buf, off, fd, file_off, handle, buf_off, length, 0)
+            off += req_sz
+
+        arr_ptr = cast(byref(c_char.from_buffer(buf)), _DEV_READ_REQ_PTR)
+        self.lib.jfs_pread_device_batch(c_int64(_tid()), c_int64(self.h), arr_ptr, c_int32(n))
+        return memoryview(buf)[:need].cast('q')[5::6].tolist()
 
 
 class _File(object):
@@ -932,6 +972,41 @@ class _File(object):
         self.off += n
         return n
 
+    def pread_device_aligned_window(self, dev_buf, length, file_offset=0, buf_offset=0, alignment=4096):
+        """Read an unaligned [file_offset, file_offset+length) span via an aligned P2P DMA window.
+
+        Rounds file_offset down and end up to `alignment` (power of 2, default 4096) so transfers
+        stay on the zero-copy NVMe->VRAM P2P fast path (e.g. non-4KiB safetensors headers).
+        Callers slice or shift their tensor starting at `buf_offset + leading_pad` on-device.
+
+        Returns (valid_bytes, leading_pad, window_bytes).
+        """
+        align = int(alignment)
+        if align <= 0 or (align & (align - 1)) != 0:
+            raise ValueError('alignment must be a positive power of 2')
+        file_off = int(file_offset)
+        buf_off = int(buf_offset)
+        req_len = int(length)
+        if file_off < 0 or buf_off < 0 or req_len < 0:
+            raise ValueError('length, buf_offset, and file_offset must be non-negative')
+        if buf_off % align != 0:
+            raise ValueError('buf_offset must be aligned to alignment')
+        if req_len == 0:
+            return 0, 0, 0
+        aligned_off = file_off & ~(align - 1)
+        leading_pad = file_off - aligned_off
+        aligned_end = (file_off + req_len + align - 1) & ~(align - 1)
+        window_len = aligned_end - aligned_off
+        if isinstance(dev_buf, DeviceBuffer) and buf_off + window_len > dev_buf.size:
+            raise ValueError('device buffer too small for aligned window')
+        n = self.pread_device(dev_buf, length=window_len, file_offset=aligned_off, buf_offset=buf_off)
+        valid = n - leading_pad
+        if valid < 0:
+            valid = 0
+        elif valid > req_len:
+            valid = req_len
+        return valid, leading_pad, n
+
     def read_to_tensor(self, tensor, file_offset=0, length=None, buf_offset=0):
         """Register a tensor-like device memory object, read into it via xDS, and unregister."""
         if self._client is None:
@@ -1019,6 +1094,17 @@ class File(object):
         n = self._file.pread_device(dev_buf, length=length, file_offset=pos, buf_offset=buf_offset)
         self.io.seek(pos + n)
         return n
+
+    def pread_device_aligned_window(self, dev_buf, length, file_offset=0, buf_offset=0, alignment=4096):
+        """Read an unaligned [file_offset, file_offset+length) span via an aligned P2P DMA window.
+
+        Returns (valid_bytes, leading_pad, window_bytes); see _File.pread_device_aligned_window.
+        """
+        if self._file.writable() and self.raw_io is not self._file:
+            self.io.flush()
+        return self._file.pread_device_aligned_window(
+            dev_buf, length=length, file_offset=file_offset, buf_offset=buf_offset, alignment=alignment
+        )
 
     def read_to_tensor(self, tensor, file_offset=0, length=None, buf_offset=0):
         """Register a tensor-like device memory object, read into it via xDS, and unregister."""

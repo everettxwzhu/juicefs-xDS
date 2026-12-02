@@ -85,10 +85,21 @@ func (b *xdsCPUBuf) release() {
 	b.cache.cpuWG.Done()
 }
 
+// xdsBlockKey uniquely identifies an immutable JuiceFS block without heap-allocated strings.
+type xdsBlockKey struct {
+	sliceID uint64
+	indx    uint32
+}
+
+type xdsStagingSlot struct {
+	blob uintptr
+	off  uint64
+}
+
 // xdsEntry tracks one JuiceFS block stored in an aligned xDS blob slot.
 // Intrusive doubly-linked pointers maintain O(1) LRU order with zero per-entry heap wrapper.
 type xdsEntry struct {
-	key        string
+	key        xdsBlockKey
 	slot       uint32
 	blobHandle uintptr
 	blobOff    uint64
@@ -113,8 +124,8 @@ type xdsLoadCall struct {
 // Strict global resource acquisition order (deadlock-free DAG):
 //
 //  1. cachedStore.currentDownload (outermost, storage download paths only)
-//  2. xdsCache slot / entry pin   (acquireSlot / pin)
-//  3. xdsCache.stagingMu          (unaligned staging/RMW paths only)
+//  2. xdsCache slot / entry pin   (acquireSlot / pin / pinBatch)
+//  3. xdsCache.stagingPool        (unaligned staging/RMW paths only)
 //  4. xdsCache CPU buffer         (acquireCPUBuf — leaf resource, never waits for 1..3)
 type xdsCache struct {
 	client      xdsTransport
@@ -127,12 +138,12 @@ type xdsCache struct {
 	eviction    string
 	ioTimeout   time.Duration
 
-	// Reserved slots allocated at startup for hardware-agnostic zero-fill and unaligned RMW.
-	zeroBlob    uintptr
-	zeroOff     uint64
-	stagingBlob uintptr
-	stagingOff  uint64
-	stagingMu   sync.Mutex
+	// Reserved slots allocated at startup for hardware-agnostic zero-fill and unaligned staging/RMW.
+	zeroBlob      uintptr
+	zeroOff       uint64
+	stagingPool   chan xdsStagingSlot
+	stagingCap    int
+	reservedSlots int
 
 	// Reusable pool of xDS shared hugepage CPU buffers (zero-copy DMA with xds_service).
 	cpuPool    chan *xdsCPUBuf
@@ -143,17 +154,18 @@ type xdsCache struct {
 	closeCh    chan struct{}
 	cpuWG      sync.WaitGroup
 
-	mu        sync.Mutex
-	cond      *sync.Cond
-	closed    atomic.Bool
-	growing   bool
-	blobs     []uintptr
-	freeSlots []uint32
-	entries   map[string]*xdsEntry
-	loading   map[string]*xdsLoadCall
-	lruHead   *xdsEntry
-	lruTail   *xdsEntry
-	used      int64
+	mu         sync.Mutex
+	cond       *sync.Cond
+	closed     atomic.Bool
+	growing    bool
+	waveBudget int
+	blobs      []uintptr
+	freeSlots  []uint32
+	entries    map[xdsBlockKey]*xdsEntry
+	loading    map[xdsBlockKey]*xdsLoadCall
+	lruHead    *xdsEntry
+	lruTail    *xdsEntry
+	used       int64
 }
 
 func alignUpU64(v, align uint64) uint64 {
@@ -206,8 +218,19 @@ func newXDSCacheWithTransport(client xdsTransport, config *Config) (*xdsCache, e
 			maxBlobs = wantBlobs
 		}
 	}
-	if uint64(maxBlobs)*uint64(slotsPerBlob) < 3 {
+	totalSlots := uint64(maxBlobs) * uint64(slotsPerBlob)
+	if totalSlots < 3 {
 		return nil, fmt.Errorf("xds: need at least 3 slots (have %d blobs * %d slots/blob)", maxBlobs, slotsPerBlob)
+	}
+	stagingCap := 1
+	if totalSlots >= 32 {
+		stagingCap = min(8, int(totalSlots/16))
+	}
+	reservedSlots := 1 + stagingCap
+	dataSlots := int(totalSlots) - reservedSlots
+	waveBudget := 0
+	if dataSlots >= 4 {
+		waveBudget = dataSlots / 2
 	}
 
 	timeout := config.GetTimeout
@@ -223,20 +246,24 @@ func newXDSCacheWithTransport(client xdsTransport, config *Config) (*xdsCache, e
 	}
 
 	c := &xdsCache{
-		client:      client,
-		serviceName: config.XDSService,
-		ioUnit:      meta.IOUnitSize,
-		blobSize:    meta.BlobSizeBytes,
-		slotSize:    slotSize,
-		slotsPerBlb: slotsPerBlob,
-		maxBlobs:    maxBlobs,
-		eviction:    config.CacheEviction,
-		ioTimeout:   timeout,
-		cpuPool:     make(chan *xdsCPUBuf, poolCap),
-		cpuPoolCap:  poolCap,
-		closeCh:     make(chan struct{}),
-		entries:     make(map[string]*xdsEntry, 1024),
-		loading:     make(map[string]*xdsLoadCall),
+		client:        client,
+		serviceName:   config.XDSService,
+		ioUnit:        meta.IOUnitSize,
+		blobSize:      meta.BlobSizeBytes,
+		slotSize:      slotSize,
+		slotsPerBlb:   slotsPerBlob,
+		maxBlobs:      maxBlobs,
+		eviction:      config.CacheEviction,
+		ioTimeout:     timeout,
+		stagingPool:   make(chan xdsStagingSlot, stagingCap),
+		stagingCap:    stagingCap,
+		reservedSlots: reservedSlots,
+		waveBudget:    waveBudget,
+		cpuPool:       make(chan *xdsCPUBuf, poolCap),
+		cpuPoolCap:    poolCap,
+		closeCh:       make(chan struct{}),
+		entries:       make(map[xdsBlockKey]*xdsEntry, 1024),
+		loading:       make(map[xdsBlockKey]*xdsLoadCall),
 	}
 	c.cond = sync.NewCond(&c.mu)
 
@@ -276,26 +303,28 @@ func (c *xdsCache) initReservedSlots() error {
 	}
 
 	initBlobs := min(c.maxBlobs, defaultXDSPrealloc)
-	for len(c.freeSlots) < 2 || len(c.blobs) < initBlobs {
+	for len(c.freeSlots) < c.reservedSlots || len(c.blobs) < initBlobs {
 		if len(c.blobs) >= c.maxBlobs {
 			break
 		}
 		if err := leaseBlob(); err != nil {
-			if len(c.freeSlots) >= 2 {
+			if len(c.freeSlots) >= c.reservedSlots {
 				break
 			}
 			return err
 		}
 	}
-	if len(c.freeSlots) < 2 {
-		return fmt.Errorf("xds: unable to reserve zero/staging slots")
+	if len(c.freeSlots) < c.reservedSlots {
+		return fmt.Errorf("xds: unable to reserve %d zero/staging slots", c.reservedSlots)
 	}
 
 	zeroSlot := c.freeSlots[0]
-	stagingSlot := c.freeSlots[1]
-	c.freeSlots = c.freeSlots[2:]
 	c.zeroBlob, c.zeroOff = c.slotLocationLocked(zeroSlot)
-	c.stagingBlob, c.stagingOff = c.slotLocationLocked(stagingSlot)
+	for i := 0; i < c.stagingCap; i++ {
+		bh, bo := c.slotLocationLocked(c.freeSlots[1+i])
+		c.stagingPool <- xdsStagingSlot{blob: bh, off: bo}
+	}
+	c.freeSlots = c.freeSlots[c.reservedSlots:]
 
 	// Pre-allocate bounded CPU buffers so early concurrent fills avoid control-plane allocations.
 	initCPUs := min(c.cpuPoolCap, defaultXDSPrealloc)
@@ -395,6 +424,127 @@ func (c *xdsCache) acquireCPUBuf(ctx context.Context) (*xdsCPUBuf, error) {
 	}
 }
 
+// tryAcquireCPUBuf opportunistically borrows an extra CPU buffer without blocking (used to
+// expand multi-slot staging waves without risking hold-and-wait deadlock across concurrent callers).
+func (c *xdsCache) tryAcquireCPUBuf() (*xdsCPUBuf, bool) {
+	if c.client.Faulted() != nil {
+		return nil, false
+	}
+	c.closeMu.RLock()
+	if c.closed.Load() {
+		c.closeMu.RUnlock()
+		return nil, false
+	}
+	c.cpuWG.Add(1)
+	c.closeMu.RUnlock()
+
+	select {
+	case b := <-c.cpuPool:
+		b.refs.Store(1)
+		return b, true
+	default:
+	}
+
+	c.cpuMu.Lock()
+	if !c.closed.Load() && len(c.cpuAll) < c.cpuPoolCap {
+		raw, err := c.client.AllocCPUBuffer(c.slotSize)
+		if err != nil {
+			c.cpuMu.Unlock()
+			c.cpuWG.Done()
+			return nil, false
+		}
+		b := &xdsCPUBuf{buf: raw, cache: c}
+		b.refs.Store(1)
+		c.cpuAll = append(c.cpuAll, b)
+		c.cpuMu.Unlock()
+		return b, true
+	}
+	c.cpuMu.Unlock()
+	c.cpuWG.Done()
+	return nil, false
+}
+
+func (c *xdsCache) acquireStagingSlot(ctx context.Context) (xdsStagingSlot, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return xdsStagingSlot{}, err
+	}
+	if err := c.client.Faulted(); err != nil {
+		return xdsStagingSlot{}, err
+	}
+	if c.closed.Load() {
+		return xdsStagingSlot{}, xdsclient.ErrClosed
+	}
+	select {
+	case s := <-c.stagingPool:
+		return s, nil
+	default:
+	}
+	select {
+	case s := <-c.stagingPool:
+		return s, nil
+	case <-c.client.FaultCh():
+		if err := c.client.Faulted(); err != nil {
+			return xdsStagingSlot{}, err
+		}
+		return xdsStagingSlot{}, xdsclient.ErrTimeout
+	case <-c.closeCh:
+		return xdsStagingSlot{}, xdsclient.ErrClosed
+	case <-ctx.Done():
+		return xdsStagingSlot{}, ctx.Err()
+	}
+}
+
+func (c *xdsCache) tryAcquireStagingSlot() (xdsStagingSlot, bool) {
+	if c.closed.Load() || c.client.Faulted() != nil {
+		return xdsStagingSlot{}, false
+	}
+	select {
+	case s := <-c.stagingPool:
+		return s, true
+	default:
+		return xdsStagingSlot{}, false
+	}
+}
+
+func (c *xdsCache) releaseStagingSlot(s xdsStagingSlot) {
+	if s.blob == 0 || c.closed.Load() {
+		return
+	}
+	select {
+	case c.stagingPool <- s:
+	default:
+	}
+}
+
+// tryAcquireWaveBudget non-blockingly reserves up to want multi-block wave pin tokens from the
+// global <= totalDataSlots/2 budget. Returning 0 instructs the caller to fall back to single-slot
+// streaming (W=1), guaranteeing multi-caller deadlock freedom for any cache size.
+func (c *xdsCache) tryAcquireWaveBudget(want int) int {
+	if want < 2 {
+		return 0
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.waveBudget < 2 {
+		return 0
+	}
+	grant := min(want, c.waveBudget)
+	c.waveBudget -= grant
+	return grant
+}
+
+func (c *xdsCache) releaseWaveBudget(n int) {
+	if n <= 0 {
+		return
+	}
+	c.mu.Lock()
+	c.waveBudget += n
+	c.mu.Unlock()
+}
+
 func (c *xdsCache) close() error {
 	return c.closeResources(true)
 }
@@ -482,7 +632,7 @@ func (c *xdsCache) lruTouchLocked(e *xdsEntry) {
 // --- Pinning & Slot Allocation ---
 
 // pin looks up key and increments its pin count so it cannot be evicted while DMA is in flight.
-func (c *xdsCache) pin(key string) *xdsEntry {
+func (c *xdsCache) pin(key xdsBlockKey) *xdsEntry {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.closed.Load() {
@@ -495,6 +645,37 @@ func (c *xdsCache) pin(key string) *xdsEntry {
 	e.pins++
 	c.lruTouchLocked(e)
 	return e
+}
+
+// pinBatch looks up and pins all aligned tasks under a single mutex acquisition, building
+// coalesced hitOps directly and returning any uncached tasks as misses.
+func (c *xdsCache) pinBatch(tasks []alignedBlockTask) (pinned []*xdsEntry, hitOps []xdsclient.IOOp, misses []alignedBlockTask, hitCnt int, hitBytes int64) {
+	pinned = make([]*xdsEntry, 0, len(tasks))
+	hitOps = make([]xdsclient.IOOp, 0, len(tasks))
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed.Load() {
+		misses = append(misses, tasks...)
+		return nil, nil, misses, 0, 0
+	}
+	for _, t := range tasks {
+		if t.sliceID == 0 {
+			hitOps = appendCoalescedReadOp(hitOps, c.slotSize, c.zeroBlob, c.zeroOff, t.length, t.dstRef, t.dstOff)
+			continue
+		}
+		if e := c.entries[t.key]; e != nil {
+			e.pins++
+			c.lruTouchLocked(e)
+			pinned = append(pinned, e)
+			hitOps = appendCoalescedReadOp(hitOps, c.slotSize, e.blobHandle, e.blobOff+t.blockOff, t.length, t.dstRef, t.dstOff)
+			hitCnt++
+			hitBytes += int64(t.length)
+			continue
+		}
+		misses = append(misses, t)
+	}
+	return pinned, hitOps, misses, hitCnt, hitBytes
 }
 
 func (c *xdsCache) unpin(e *xdsEntry) {
@@ -628,12 +809,12 @@ func (c *xdsCache) evictOneLocked() (uint32, uintptr, uint64, bool) {
 // populateAndPin loads a missing block directly into a pooled xDS hugepage CPU buffer via fillFn,
 // writes it into an xDS NVMe slot, publishes it to the cache, and returns the entry already pinned.
 // Acquires Slot BEFORE CPUBuf (global rank 2 -> 4) so misses can never deadlock with CPU hit reads.
-func (c *xdsCache) populateAndPin(ctx context.Context, key string, blockSize int, fillFn func(ctx context.Context, cbuf *xdsCPUBuf) error) (*xdsEntry, error) {
+func (c *xdsCache) populateAndPin(ctx context.Context, key xdsBlockKey, blockSize int, fillFn func(ctx context.Context, cbuf *xdsCPUBuf) error) (*xdsEntry, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if uint64(blockSize) > c.slotSize {
-		return nil, fmt.Errorf("xds: block %s size %d exceeds slot size %d", key, blockSize, c.slotSize)
+		return nil, fmt.Errorf("xds: block %d_%d size %d exceeds slot size %d", key.sliceID, key.indx, blockSize, c.slotSize)
 	}
 
 	c.mu.Lock()
@@ -779,8 +960,16 @@ func (c *xdsCache) writeDeviceAlignedViaStaging(ctx context.Context, dst *Device
 	if dstOff%c.ioUnit != 0 || uint64(len(data))%c.ioUnit != 0 {
 		return syscall.EINVAL
 	}
-	c.stagingMu.Lock()
-	defer c.stagingMu.Unlock()
+	st, err := c.acquireStagingSlot(ctx)
+	if err != nil {
+		return err
+	}
+	quarantineStage := false
+	defer func() {
+		if !quarantineStage {
+			c.releaseStagingSlot(st)
+		}
+	}()
 
 	cbuf, err := c.acquireCPUBuf(ctx)
 	if err != nil {
@@ -796,25 +985,29 @@ func (c *xdsCache) writeDeviceAlignedViaStaging(ctx context.Context, dst *Device
 		copy(cbuf.buf.Data[:n], data[off:off+n])
 		if err := c.client.ExecOps([]xdsclient.IOOp{{
 			Kind:         xdsclient.OpWrite,
-			BlobHandle:   c.stagingBlob,
-			BlobOffset:   c.stagingOff,
+			BlobHandle:   st.blob,
+			BlobOffset:   st.off,
 			BufferRef:    cbuf.buf.Ref,
 			BufferOffset: 0,
 			Size:         n,
 		}}, c.ioTimeout); err != nil {
 			if c.client.HasUncompletedDMA() {
 				cbuf.quarantine()
+				quarantineStage = true
 			}
 			return err
 		}
 		if err := c.client.ExecOps([]xdsclient.IOOp{{
 			Kind:         xdsclient.OpRead,
-			BlobHandle:   c.stagingBlob,
-			BlobOffset:   c.stagingOff,
+			BlobHandle:   st.blob,
+			BlobOffset:   st.off,
 			BufferRef:    dst.Ref,
 			BufferOffset: dstOff + off,
 			Size:         n,
 		}}, c.ioTimeout); err != nil {
+			if c.client.HasUncompletedDMA() {
+				quarantineStage = true
+			}
 			return err
 		}
 		off += n
@@ -834,8 +1027,16 @@ func (c *xdsCache) writeDeviceSubSectorRMW(ctx context.Context, dst *DeviceBuffe
 		return syscall.EINVAL
 	}
 
-	c.stagingMu.Lock()
-	defer c.stagingMu.Unlock()
+	st, err := c.acquireStagingSlot(ctx)
+	if err != nil {
+		return err
+	}
+	quarantineStage := false
+	defer func() {
+		if !quarantineStage {
+			c.releaseStagingSlot(st)
+		}
+	}()
 
 	cbuf, err := c.acquireCPUBuf(ctx)
 	if err != nil {
@@ -846,24 +1047,28 @@ func (c *xdsCache) writeDeviceSubSectorRMW(ctx context.Context, dst *DeviceBuffe
 	// 1. Save existing sector from device VRAM -> staging slot -> CPU hugepage buffer.
 	if err := c.client.ExecOps([]xdsclient.IOOp{{
 		Kind:         xdsclient.OpWrite,
-		BlobHandle:   c.stagingBlob,
-		BlobOffset:   c.stagingOff,
+		BlobHandle:   st.blob,
+		BlobOffset:   st.off,
 		BufferRef:    dst.Ref,
 		BufferOffset: sectorBase,
 		Size:         c.ioUnit,
 	}}, c.ioTimeout); err != nil {
+		if c.client.HasUncompletedDMA() {
+			quarantineStage = true
+		}
 		return err
 	}
 	if err := c.client.ExecOps([]xdsclient.IOOp{{
 		Kind:         xdsclient.OpRead,
-		BlobHandle:   c.stagingBlob,
-		BlobOffset:   c.stagingOff,
+		BlobHandle:   st.blob,
+		BlobOffset:   st.off,
 		BufferRef:    cbuf.buf.Ref,
 		BufferOffset: 0,
 		Size:         c.ioUnit,
 	}}, c.ioTimeout); err != nil {
 		if c.client.HasUncompletedDMA() {
 			cbuf.quarantine()
+			quarantineStage = true
 		}
 		return err
 	}
@@ -872,25 +1077,32 @@ func (c *xdsCache) writeDeviceSubSectorRMW(ctx context.Context, dst *DeviceBuffe
 	copy(cbuf.buf.Data[inSector:inSector+uint64(len(data))], data)
 	if err := c.client.ExecOps([]xdsclient.IOOp{{
 		Kind:         xdsclient.OpWrite,
-		BlobHandle:   c.stagingBlob,
-		BlobOffset:   c.stagingOff,
+		BlobHandle:   st.blob,
+		BlobOffset:   st.off,
 		BufferRef:    cbuf.buf.Ref,
 		BufferOffset: 0,
 		Size:         c.ioUnit,
 	}}, c.ioTimeout); err != nil {
 		if c.client.HasUncompletedDMA() {
 			cbuf.quarantine()
+			quarantineStage = true
 		}
 		return err
 	}
-	return c.client.ExecOps([]xdsclient.IOOp{{
+	if err := c.client.ExecOps([]xdsclient.IOOp{{
 		Kind:         xdsclient.OpRead,
-		BlobHandle:   c.stagingBlob,
-		BlobOffset:   c.stagingOff,
+		BlobHandle:   st.blob,
+		BlobOffset:   st.off,
 		BufferRef:    dst.Ref,
 		BufferOffset: sectorBase,
 		Size:         c.ioUnit,
-	}}, c.ioTimeout)
+	}}, c.ioTimeout); err != nil {
+		if c.client.HasUncompletedDMA() {
+			quarantineStage = true
+		}
+		return err
+	}
+	return nil
 }
 
 // --- Bypass cache maintenance & unaligned CPU-staging read helpers ---
@@ -934,7 +1146,7 @@ func (c *xdsCache) readEntryCPU(ctx context.Context, e *xdsEntry, off int, dst [
 	return false, nil
 }
 
-func (c *xdsCache) remove(key string) {
+func (c *xdsCache) remove(key xdsBlockKey) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.closed.Load() {
@@ -954,7 +1166,7 @@ func (c *xdsCache) remove(key string) {
 	}
 }
 
-func (c *xdsCache) exist(key string) (string, bool) {
+func (c *xdsCache) exist(key xdsBlockKey) (string, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.closed.Load() {

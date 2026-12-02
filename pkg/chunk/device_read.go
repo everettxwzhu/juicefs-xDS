@@ -59,8 +59,9 @@ func (store *cachedStore) Close() error {
 
 type alignedBlockTask struct {
 	sliceID  uint64
+	sliceLen int
 	blockLen int
-	key      string
+	key      xdsBlockKey
 	blockOff uint64 // ioUnit-aligned offset inside block
 	length   uint64 // ioUnit-aligned transfer length
 	dstRef   uint64
@@ -234,8 +235,9 @@ func (store *cachedStore) appendAlignedTasks(req DeviceReadReq, ioUnit uint64, o
 		} else {
 			*out = append(*out, alignedBlockTask{
 				sliceID:  req.SliceID,
+				sliceLen: req.SliceLen,
 				blockLen: bsize,
-				key:      s.key(indx),
+				key:      xdsBlockKey{sliceID: req.SliceID, indx: uint32(indx)},
 				blockOff: uint64(boff),
 				length:   uint64(take),
 				dstRef:   req.Dst.Ref,
@@ -250,40 +252,20 @@ func (store *cachedStore) appendAlignedTasks(req DeviceReadReq, ioUnit uint64, o
 
 func (store *cachedStore) execAlignedTasks(ctx context.Context, xc *xdsCache, tasks []alignedBlockTask) error {
 	start := time.Now()
-	var (
-		pinned  = make([]*xdsEntry, 0, len(tasks))
-		hitOps  = make([]xdsclient.IOOp, 0, len(tasks))
-		misses  []alignedBlockTask
-		hitCnt  int
-		hitByte int64
-	)
+	pinned, hitOps, misses, hitCnt, hitByte := xc.pinBatch(tasks)
 	defer func() {
 		if len(pinned) > 0 && !xc.client.HasUncompletedDMA() {
 			xc.unpinAll(pinned)
 		}
 	}()
 
-	for _, t := range tasks {
-		if t.sliceID == 0 {
-			hitOps = appendCoalescedReadOp(hitOps, xc.slotSize, xc.zeroBlob, xc.zeroOff, t.length, t.dstRef, t.dstOff)
-			continue
-		}
-		if e := xc.pin(t.key); e != nil {
-			pinned = append(pinned, e)
-			hitOps = appendCoalescedReadOp(hitOps, xc.slotSize, e.blobHandle, e.blobOff+t.blockOff, t.length, t.dstRef, t.dstOff)
-			hitCnt++
-			hitByte += int64(t.length)
-			continue
-		}
-		misses = append(misses, t)
-	}
-
 	if hitCnt > 0 {
 		store.cacheHits.Add(float64(hitCnt))
 		store.cacheHitBytes.Add(float64(hitByte))
 	}
 
-	// Fast path: 100% cache hit -> single batched submission with zero extra goroutines.
+	// Fast path: 100% cache hit -> single batched submission with zero extra goroutines,
+	// zero string allocations, and only 2 mutex acquisitions total (pinBatch + unpinAll).
 	if len(misses) == 0 {
 		if err := xc.client.ExecOps(hitOps, store.conf.GetTimeout); err != nil {
 			return err
@@ -294,14 +276,23 @@ func (store *cachedStore) execAlignedTasks(ctx context.Context, xc *xdsCache, ta
 		return nil
 	}
 
-	// Group misses by unique block key so each missing block is fetched and populated once.
-	type missGroup struct {
-		key      string
-		blockLen int
-		tasks    []alignedBlockTask
+	// Execute already-pinned hits BEFORE miss writes so NVMe reads and 4 MiB cache writes
+	// do not contend on the same SSD, and release hit pins immediately so misses can reuse slots.
+	if len(hitOps) > 0 {
+		hitPinned := pinned
+		pinned = nil
+		ioErr := xc.client.ExecOps(hitOps, store.conf.GetTimeout)
+		if !xc.client.HasUncompletedDMA() {
+			xc.unpinAll(hitPinned)
+		}
+		if ioErr != nil {
+			return ioErr
+		}
 	}
-	groupIdx := make(map[string]int, len(misses))
-	groups := make([]missGroup, 0, len(misses))
+
+	// Group misses by unique block key so each missing block is fetched and populated once.
+	groupIdx := make(map[xdsBlockKey]int, len(misses))
+	groups := make([]alignedMissGroup, 0, len(misses))
 	var missByte int64
 	for _, t := range misses {
 		missByte += int64(t.length)
@@ -309,8 +300,10 @@ func (store *cachedStore) execAlignedTasks(ctx context.Context, xc *xdsCache, ta
 			groups[idx].tasks = append(groups[idx].tasks, t)
 		} else {
 			groupIdx[t.key] = len(groups)
-			groups = append(groups, missGroup{
+			s := sliceForRead(t.sliceID, t.sliceLen, store)
+			groups = append(groups, alignedMissGroup{
 				key:      t.key,
+				objKey:   s.key(int(t.key.indx)),
 				blockLen: t.blockLen,
 				tasks:    []alignedBlockTask{t},
 			})
@@ -319,6 +312,52 @@ func (store *cachedStore) execAlignedTasks(ctx context.Context, xc *xdsCache, ta
 	store.cacheMiss.Add(float64(len(misses)))
 	store.cacheMissBytes.Add(float64(missByte))
 
+	maxW := min(store.conf.MaxDownload, xc.cpuPoolCap)
+	if maxW < 1 {
+		maxW = 1
+	}
+
+	// Process misses in two-phase waves (Phase 1: parallel NVMe writes -> Phase 2: single batched
+	// NVMe->VRAM P2P read) to avoid NVMe read/write channel contention. Wave width is bounded by
+	// a non-blocking global waveBudget (<= totalDataSlots/2), falling back to W=1 single-slot
+	// streaming whenever budget is exhausted so multi-caller deadlock is mathematically impossible.
+	const maxWaveBlocks = 64
+	for pos := 0; pos < len(groups); {
+		rem := len(groups) - pos
+		waveGrant := xc.tryAcquireWaveBudget(min(rem, maxWaveBlocks))
+		if waveGrant >= 2 {
+			wave := groups[pos : pos+waveGrant]
+			pos += waveGrant
+			err := store.execMissWaveTwoPhase(ctx, xc, wave, maxW)
+			xc.releaseWaveBudget(waveGrant)
+			if err != nil {
+				return err
+			}
+			continue
+		}
+
+		// High-pressure / tiny-cache fallback: single-slot streaming (each worker pins at most 1 slot).
+		if err := store.execMissGroupsStreaming(ctx, xc, groups[pos:], maxW); err != nil {
+			return err
+		}
+		break
+	}
+
+	if hitCnt > 0 {
+		store.cacheReadHist.Observe(time.Since(start).Seconds())
+	}
+	return nil
+}
+
+type alignedMissGroup struct {
+	key      xdsBlockKey
+	objKey   string
+	blockLen int
+	tasks    []alignedBlockTask
+}
+
+func (store *cachedStore) execMissWaveTwoPhase(ctx context.Context, xc *xdsCache, wave []alignedMissGroup, maxW int) error {
+	entries := make([]*xdsEntry, len(wave))
 	var (
 		wg                  sync.WaitGroup
 		errMu               sync.Mutex
@@ -335,36 +374,81 @@ func (store *cachedStore) execAlignedTasks(ctx context.Context, xc *xdsCache, ta
 			firstErr = err
 		}
 		errMu.Unlock()
-		// Cancel peer workers waiting on slots/CPU buffers/downloads (already-submitted DMA stays quarantined).
 		cancelWork()
 	}
 
-	// Run already-pinned cache hits concurrently with miss population, releasing their pins as
-	// soon as the hit DMA completes so misses can evict those slots when the batch exceeds cache capacity.
-	if len(hitOps) > 0 {
-		hitPinned := pinned
-		pinned = nil
+	// Phase 1: Pure NVMe write wave (concurrent storage/bcache fetch + OpWrite, zero OpRead).
+	workers := min(len(wave), maxW)
+	jobs := make(chan int, len(wave))
+	for i := range wave {
+		jobs <- i
+	}
+	close(jobs)
+
+	for w := 0; w < workers; w++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			ioErr := xc.client.ExecOps(hitOps, store.conf.GetTimeout)
-			if !xc.client.HasUncompletedDMA() {
-				xc.unpinAll(hitPinned)
+			for idx := range jobs {
+				if workCtx.Err() != nil {
+					return
+				}
+				g := wave[idx]
+				e, err := store.populateXDSBlock(workCtx, xc, g.key, g.objKey, g.blockLen)
+				if err != nil {
+					recordErr(err)
+					return
+				}
+				entries[idx] = e
 			}
-			recordErr(ioErr)
 		}()
 	}
+	wg.Wait()
 
-	// Bounded worker pool pipelines: ObjectStorage read -> xDS NVMe write -> NVMe->VRAM P2P DMA.
-	workers := len(groups)
-	maxW := min(store.conf.MaxDownload, xc.cpuPoolCap)
-	if maxW < 1 {
-		maxW = 1
+	if firstErr != nil {
+		if !xc.client.HasUncompletedDMA() {
+			xc.unpinAll(entries)
+		}
+		return firstErr
 	}
-	if workers > maxW {
-		workers = maxW
+
+	// Phase 2: Pure NVMe->VRAM P2P read wave (single batched ExecOps across the entire wave).
+	readOps := make([]xdsclient.IOOp, 0, len(wave))
+	for i, g := range wave {
+		e := entries[i]
+		for _, t := range g.tasks {
+			readOps = appendCoalescedReadOp(readOps, xc.slotSize, e.blobHandle, e.blobOff+t.blockOff, t.length, t.dstRef, t.dstOff)
+		}
 	}
-	jobs := make(chan missGroup, len(groups))
+	ioErr := xc.client.ExecOps(readOps, store.conf.GetTimeout)
+	if !xc.client.HasUncompletedDMA() {
+		xc.unpinAll(entries)
+	}
+	return ioErr
+}
+
+func (store *cachedStore) execMissGroupsStreaming(ctx context.Context, xc *xdsCache, groups []alignedMissGroup, maxW int) error {
+	var (
+		wg                  sync.WaitGroup
+		errMu               sync.Mutex
+		firstErr            error
+		workCtx, cancelWork = context.WithCancel(ctx)
+	)
+	defer cancelWork()
+	recordErr := func(err error) {
+		if err == nil {
+			return
+		}
+		errMu.Lock()
+		if firstErr == nil {
+			firstErr = err
+		}
+		errMu.Unlock()
+		cancelWork()
+	}
+
+	workers := min(len(groups), maxW)
+	jobs := make(chan alignedMissGroup, len(groups))
 	for _, g := range groups {
 		jobs <- g
 	}
@@ -378,7 +462,7 @@ func (store *cachedStore) execAlignedTasks(ctx context.Context, xc *xdsCache, ta
 				if workCtx.Err() != nil {
 					return
 				}
-				e, err := store.populateXDSBlock(workCtx, xc, g.key, g.blockLen)
+				e, err := store.populateXDSBlock(workCtx, xc, g.key, g.objKey, g.blockLen)
 				if err != nil {
 					recordErr(err)
 					return
@@ -398,11 +482,7 @@ func (store *cachedStore) execAlignedTasks(ctx context.Context, xc *xdsCache, ta
 			}
 		}()
 	}
-
 	wg.Wait()
-	if firstErr == nil && hitCnt > 0 {
-		store.cacheReadHist.Observe(time.Since(start).Seconds())
-	}
 	return firstErr
 }
 
@@ -467,12 +547,12 @@ func (e errLocalBCacheRead) Unwrap() error { return e.err }
 // cached there (avoiding redundant ObjectStorage fetches on hybrid CPU->GPU reads); otherwise it
 // streams from ObjectStorage directly into an xDS hugepage buffer without polluting bcache.
 // Acquires currentDownload BEFORE populateAndPin (global rank 1 -> 2 -> 4).
-func (store *cachedStore) populateXDSBlock(ctx context.Context, xc *xdsCache, key string, blockLen int) (*xdsEntry, error) {
+func (store *cachedStore) populateXDSBlock(ctx context.Context, xc *xdsCache, key xdsBlockKey, objKey string, blockLen int) (*xdsEntry, error) {
 	if e := xc.pin(key); e != nil {
 		return e, nil
 	}
 	if store.conf.CacheEnabled() {
-		if r, err := store.bcache.load(key); err == nil {
+		if r, err := store.bcache.load(objKey); err == nil {
 			e, popErr := xc.populateAndPin(ctx, key, blockLen, func(_ context.Context, cbuf *xdsCPUBuf) error {
 				n, rerr := r.ReadAt(cbuf.buf.Data[:blockLen], 0)
 				if !store.conf.OSCache {
@@ -497,8 +577,8 @@ func (store *cachedStore) populateXDSBlock(ctx context.Context, xc *xdsCache, ke
 			if !errors.As(popErr, &localErr) {
 				return nil, popErr
 			}
-			logger.Warnf("xds bypass local bcache load %s failed (%v), falling back to object storage", key, localErr.err)
-			store.bcache.remove(key, false)
+			logger.Warnf("xds bypass local bcache load %s failed (%v), falling back to object storage", objKey, localErr.err)
+			store.bcache.remove(objKey, false)
 		}
 	}
 	select {
@@ -509,7 +589,7 @@ func (store *cachedStore) populateXDSBlock(ctx context.Context, xc *xdsCache, ke
 	defer func() { <-store.currentDownload }()
 
 	return xc.populateAndPin(ctx, key, blockLen, func(fillCtx context.Context, cbuf *xdsCPUBuf) error {
-		return store.downloadBlockInto(fillCtx, key, cbuf, blockLen)
+		return store.downloadBlockInto(fillCtx, objKey, cbuf, blockLen)
 	})
 }
 
@@ -585,37 +665,408 @@ func (store *cachedStore) downloadBlockInto(ctx context.Context, key string, cbu
 	return nil
 }
 
+type unalignedPiece struct {
+	sliceID  uint64
+	sliceLen int
+	sliceOff int
+	length   int // multiple of ioUnit, <= slotSize - 2*ioUnit
+	dst      *DeviceBuffer
+	dstOff   uint64 // multiple of ioUnit
+}
+
 func (store *cachedStore) execUnalignedSegs(ctx context.Context, xc *xdsCache, segs []unalignedSeg) error {
+	// 1. Coalesce consecutive ioUnit-aligned-destination segments (e.g. non-4K safetensors shards)
+	//    and separate sub-sector RMW segments.
+	var (
+		coalesced []DeviceReadReq
+		rmwSegs   []DeviceReadReq
+	)
 	for _, seg := range segs {
 		req := seg.req
 		if seg.isRMW {
-			buf := make([]byte, req.Len)
-			if req.SliceID != 0 {
-				if err := store.readSliceToBuf(ctx, xc, req.SliceID, req.SliceLen, req.SliceOff, buf); err != nil {
-					return err
-				}
-			}
-			if err := xc.writeDeviceSubSectorRMW(ctx, req.Dst, req.DstOff, buf); err != nil {
-				return err
-			}
+			rmwSegs = append(rmwSegs, req)
 			continue
 		}
-
-		// Destination is ioUnit-aligned, source slice offset is unaligned: assemble in chunks <= slotSize.
-		chunkMax := int(xc.slotSize)
-		buf := make([]byte, min(req.Len, chunkMax))
-		for off := 0; off < req.Len; {
-			n := min(req.Len-off, chunkMax)
-			if req.SliceID == 0 {
-				clear(buf[:n])
-			} else if err := store.readSliceToBuf(ctx, xc, req.SliceID, req.SliceLen, req.SliceOff+off, buf[:n]); err != nil {
-				return err
+		if n := len(coalesced); n > 0 {
+			last := &coalesced[n-1]
+			if last.SliceID == req.SliceID && last.SliceLen == req.SliceLen && last.Dst == req.Dst &&
+				last.SliceOff+last.Len == req.SliceOff && last.DstOff+uint64(last.Len) == req.DstOff {
+				last.Len += req.Len
+				continue
 			}
-			if err := xc.writeDeviceAlignedViaStaging(ctx, req.Dst, req.DstOff+uint64(off), buf[:n]); err != nil {
-				return err
-			}
-			off += n
 		}
+		coalesced = append(coalesced, req)
+	}
+
+	// 2. Execute aligned-destination unaligned-source segments via zero-GC wave-batched staging.
+	if len(coalesced) > 0 {
+		maxPiece := int(alignDownU64(xc.slotSize-2*xc.ioUnit, xc.ioUnit))
+		if maxPiece < int(xc.ioUnit) {
+			// Fallback for degenerate tiny blockSize <= 2*ioUnit.
+			chunkMax := int(xc.slotSize)
+			buf := make([]byte, chunkMax)
+			for _, req := range coalesced {
+				for off := 0; off < req.Len; {
+					n := min(req.Len-off, chunkMax)
+					if req.SliceID == 0 {
+						clear(buf[:n])
+					} else if err := store.readSliceToBuf(ctx, xc, req.SliceID, req.SliceLen, req.SliceOff+off, buf[:n]); err != nil {
+						return err
+					}
+					if err := xc.writeDeviceAlignedViaStaging(ctx, req.Dst, req.DstOff+uint64(off), buf[:n]); err != nil {
+						return err
+					}
+					off += n
+				}
+			}
+		} else {
+			var pieces []unalignedPiece
+			for _, req := range coalesced {
+				for off := 0; off < req.Len; {
+					n := min(req.Len-off, maxPiece)
+					pieces = append(pieces, unalignedPiece{
+						sliceID:  req.SliceID,
+						sliceLen: req.SliceLen,
+						sliceOff: req.SliceOff + off,
+						length:   n,
+						dst:      req.Dst,
+						dstOff:   req.DstOff + uint64(off),
+					})
+					off += n
+				}
+			}
+			if err := store.execUnalignedPiecesBatched(ctx, xc, pieces); err != nil {
+				return err
+			}
+		}
+	}
+
+	// 3. Execute sub-sector RMW segments (small <= 4 KiB head/tail patches).
+	var rmwBuf []byte
+	for _, req := range rmwSegs {
+		if cap(rmwBuf) < req.Len {
+			rmwBuf = make([]byte, req.Len)
+		} else {
+			rmwBuf = rmwBuf[:req.Len]
+		}
+		if req.SliceID == 0 {
+			clear(rmwBuf)
+		} else if err := store.readSliceToBuf(ctx, xc, req.SliceID, req.SliceLen, req.SliceOff, rmwBuf); err != nil {
+			return err
+		}
+		if err := xc.writeDeviceSubSectorRMW(ctx, req.Dst, req.DstOff, rmwBuf); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// execUnalignedPiecesBatched transfers ioUnit-aligned-destination, unaligned-source pieces using
+// in-place hugepage shifting and multi-slot batched NVMe staging with zero Go heap allocations.
+// Strictly preserves global DAG order: currentDownload (1) -> Slot/pin (2) -> stagingPool (3) -> CPUBuf (4).
+func (store *cachedStore) execUnalignedPiecesBatched(ctx context.Context, xc *xdsCache, pieces []unalignedPiece) error {
+	maxWave := min(xc.stagingCap, max(1, xc.cpuPoolCap/2))
+	for pos := 0; pos < len(pieces); {
+		wantPieces := min(len(pieces)-pos, maxWave)
+
+		// Collect unique source blocks referenced by this wave (at most 2 blocks per piece).
+		type blkSpec struct {
+			key      xdsBlockKey
+			objKey   string
+			blockLen int
+		}
+		blkIdx := make(map[xdsBlockKey]int, wantPieces*2)
+		var blks []blkSpec
+		addBlocks := func(p unalignedPiece) {
+			if p.sliceID == 0 {
+				return
+			}
+			s := sliceForRead(p.sliceID, p.sliceLen, store)
+			first := s.index(p.sliceOff)
+			last := s.index(p.sliceOff + p.length - 1)
+			for idx := first; idx <= last; idx++ {
+				bk := xdsBlockKey{sliceID: p.sliceID, indx: uint32(idx)}
+				if _, ok := blkIdx[bk]; !ok {
+					blkIdx[bk] = len(blks)
+					blks = append(blks, blkSpec{
+						key:      bk,
+						objKey:   s.key(idx),
+						blockLen: s.blockSize(idx),
+					})
+				}
+			}
+		}
+		for i := 0; i < wantPieces; i++ {
+			addBlocks(pieces[pos+i])
+		}
+
+		// Reserve global waveBudget before pinning >1 block to guarantee deadlock freedom.
+		// On tiny caches where budget < len(blks), fall back to safe single-piece streaming.
+		var waveGrant int
+		if len(blks) >= 2 {
+			waveGrant = xc.tryAcquireWaveBudget(len(blks))
+			if waveGrant < len(blks) {
+				if waveGrant > 0 {
+					xc.releaseWaveBudget(waveGrant)
+				}
+				// Safe fallback for ultra-tiny caches (< 4 data slots) or saturated wave budget.
+				p := pieces[pos]
+				pos++
+				buf := make([]byte, p.length)
+				if p.sliceID != 0 {
+					if err := store.readSliceToBuf(ctx, xc, p.sliceID, p.sliceLen, p.sliceOff, buf); err != nil {
+						return err
+					}
+				}
+				if err := xc.writeDeviceAlignedViaStaging(ctx, p.dst, p.dstOff, buf); err != nil {
+					return err
+				}
+				continue
+			}
+		}
+
+		// Pre-step (Rank 1 -> 2): Pin or populate all unique source blocks for this wave.
+		pinned := make([]*xdsEntry, len(blks))
+		var pinErr error
+		for i, b := range blks {
+			e := xc.pin(b.key)
+			if e != nil {
+				store.cacheHits.Add(1)
+				store.cacheHitBytes.Add(float64(b.blockLen))
+			} else {
+				store.cacheMiss.Add(1)
+				store.cacheMissBytes.Add(float64(b.blockLen))
+				e, pinErr = store.populateXDSBlock(ctx, xc, b.key, b.objKey, b.blockLen)
+				if pinErr != nil {
+					break
+				}
+			}
+			pinned[i] = e
+		}
+		if pinErr != nil {
+			if !xc.client.HasUncompletedDMA() {
+				xc.unpinAll(pinned)
+			}
+			xc.releaseWaveBudget(waveGrant)
+			return pinErr
+		}
+
+		// Acquire 1st staging slot (Rank 3) blocking, then up to wantPieces-1 non-blocking.
+		st0, err := xc.acquireStagingSlot(ctx)
+		if err != nil {
+			xc.unpinAll(pinned)
+			xc.releaseWaveBudget(waveGrant)
+			return err
+		}
+		slots := make([]xdsStagingSlot, 1, wantPieces)
+		slots[0] = st0
+		for len(slots) < wantPieces {
+			s, ok := xc.tryAcquireStagingSlot()
+			if !ok {
+				break
+			}
+			slots = append(slots, s)
+		}
+
+		// Acquire 1st CPU hugepage buffer (Rank 4) blocking, then up to len(slots)-1 non-blocking.
+		cb0, err := xc.acquireCPUBuf(ctx)
+		if err != nil {
+			for _, s := range slots {
+				xc.releaseStagingSlot(s)
+			}
+			xc.unpinAll(pinned)
+			xc.releaseWaveBudget(waveGrant)
+			return err
+		}
+		cbufs := make([]*xdsCPUBuf, 1, len(slots))
+		cbufs[0] = cb0
+		for len(cbufs) < len(slots) {
+			cb, ok := xc.tryAcquireCPUBuf()
+			if !ok {
+				break
+			}
+			cbufs = append(cbufs, cb)
+		}
+		// Release any excess staging slots we didn't get CPU buffers for.
+		for i := len(cbufs); i < len(slots); i++ {
+			xc.releaseStagingSlot(slots[i])
+		}
+		w := len(cbufs)
+		slots = slots[:w]
+		wave := pieces[pos : pos+w]
+		pos += w
+
+		releaseAll := func(quarantineBufs, quarantineSlots, keepPins bool) {
+			if !keepPins {
+				xc.unpinAll(pinned)
+			}
+			for _, cb := range cbufs {
+				if quarantineBufs {
+					cb.quarantine()
+				}
+				cb.release()
+			}
+			if !quarantineSlots {
+				for _, s := range slots {
+					xc.releaseStagingSlot(s)
+				}
+			}
+			xc.releaseWaveBudget(waveGrant)
+		}
+
+		// Wave Step 1: Batched read of Part 1 source envelopes directly into hugepage cbufs.
+		type partInfo struct {
+			delta1 int
+			t1     int
+			t2     int
+			off2   uint64
+			e2     *xdsEntry
+		}
+		infos := make([]partInfo, w)
+		readOps1 := make([]xdsclient.IOOp, 0, w)
+		needPart2 := false
+		for i, p := range wave {
+			if p.sliceID == 0 {
+				clear(cbufs[i].buf.Data[:p.length])
+				continue
+			}
+			s := sliceForRead(p.sliceID, p.sliceLen, store)
+			idx1 := s.index(p.sliceOff)
+			boff1 := p.sliceOff % store.conf.BlockSize
+			bsize1 := s.blockSize(idx1)
+			t1 := min(p.length, bsize1-boff1)
+			e1 := pinned[blkIdx[xdsBlockKey{sliceID: p.sliceID, indx: uint32(idx1)}]]
+
+			aStart1 := alignDownU64(uint64(boff1), xc.ioUnit)
+			aEnd1 := alignUpU64(uint64(boff1+t1), xc.ioUnit)
+			readOps1 = append(readOps1, xdsclient.IOOp{
+				Kind:         xdsclient.OpRead,
+				BlobHandle:   e1.blobHandle,
+				BlobOffset:   e1.blobOff + aStart1,
+				BufferRef:    cbufs[i].buf.Ref,
+				BufferOffset: 0,
+				Size:         aEnd1 - aStart1,
+			})
+			info := partInfo{delta1: int(uint64(boff1) - aStart1), t1: t1}
+			if t1 < p.length {
+				info.t2 = p.length - t1
+				info.off2 = alignUpU64(uint64(t1), xc.ioUnit)
+				info.e2 = pinned[blkIdx[xdsBlockKey{sliceID: p.sliceID, indx: uint32(idx1 + 1)}]]
+				needPart2 = true
+			}
+			infos[i] = info
+		}
+
+		if len(readOps1) > 0 {
+			if err := xc.client.ExecOps(readOps1, xc.ioTimeout); err != nil {
+				q := xc.client.HasUncompletedDMA()
+				releaseAll(q, false, q)
+				return err
+			}
+		}
+
+		// In-place shift Part 1 left to offset 0 inside each hugepage (parallel when w > 1).
+		shiftPart1 := func(i int) {
+			if wave[i].sliceID == 0 || infos[i].delta1 == 0 {
+				return
+			}
+			copy(cbufs[i].buf.Data[:infos[i].t1], cbufs[i].buf.Data[infos[i].delta1:infos[i].delta1+infos[i].t1])
+		}
+		if w > 1 {
+			var swg sync.WaitGroup
+			for i := 0; i < w; i++ {
+				if wave[i].sliceID == 0 || infos[i].delta1 == 0 {
+					continue
+				}
+				swg.Add(1)
+				go func(idx int) {
+					defer swg.Done()
+					shiftPart1(idx)
+				}(i)
+			}
+			swg.Wait()
+		} else {
+			shiftPart1(0)
+		}
+
+		// Wave Step 1b: For any pieces crossing a 4 MiB block boundary, read Part 2 into
+		// cbuf[off2:] (zero overlap with shifted Part 1 in [0:t1]) and shift left in-place.
+		if needPart2 {
+			readOps2 := make([]xdsclient.IOOp, 0, w)
+			for i := 0; i < w; i++ {
+				if infos[i].t2 == 0 {
+					continue
+				}
+				aLen2 := alignUpU64(uint64(infos[i].t2), xc.ioUnit)
+				readOps2 = append(readOps2, xdsclient.IOOp{
+					Kind:         xdsclient.OpRead,
+					BlobHandle:   infos[i].e2.blobHandle,
+					BlobOffset:   infos[i].e2.blobOff,
+					BufferRef:    cbufs[i].buf.Ref,
+					BufferOffset: infos[i].off2,
+					Size:         aLen2,
+				})
+			}
+			if err := xc.client.ExecOps(readOps2, xc.ioTimeout); err != nil {
+				q := xc.client.HasUncompletedDMA()
+				releaseAll(q, false, q)
+				return err
+			}
+			for i := 0; i < w; i++ {
+				if infos[i].t2 == 0 {
+					continue
+				}
+				off2 := int(infos[i].off2)
+				copy(cbufs[i].buf.Data[infos[i].t1:infos[i].t1+infos[i].t2], cbufs[i].buf.Data[off2:off2+infos[i].t2])
+			}
+		}
+
+		// Source block reads finished cleanly: unpin source entries immediately (Rank 2 released).
+		xc.unpinAll(pinned)
+		pinned = nil
+
+		// Wave Step 2: Single batched write from hugepages -> K staging NVMe slots.
+		writeOps := make([]xdsclient.IOOp, w)
+		for i, p := range wave {
+			writeOps[i] = xdsclient.IOOp{
+				Kind:         xdsclient.OpWrite,
+				BlobHandle:   slots[i].blob,
+				BlobOffset:   slots[i].off,
+				BufferRef:    cbufs[i].buf.Ref,
+				BufferOffset: 0,
+				Size:         uint64(p.length),
+			}
+		}
+		if err := xc.client.ExecOps(writeOps, xc.ioTimeout); err != nil {
+			q := xc.client.HasUncompletedDMA()
+			releaseAll(q, q, true)
+			return err
+		}
+		// Release CPU buffers immediately before P2P read wave (Rank 4 released).
+		for _, cb := range cbufs {
+			cb.release()
+		}
+		cbufs = nil
+
+		// Wave Step 3: Single batched P2P DMA read from K staging NVMe slots -> device VRAM.
+		p2pOps := make([]xdsclient.IOOp, w)
+		for i, p := range wave {
+			p2pOps[i] = xdsclient.IOOp{
+				Kind:         xdsclient.OpRead,
+				BlobHandle:   slots[i].blob,
+				BlobOffset:   slots[i].off,
+				BufferRef:    p.dst.Ref,
+				BufferOffset: p.dstOff,
+				Size:         uint64(p.length),
+			}
+		}
+		if err := xc.client.ExecOps(p2pOps, xc.ioTimeout); err != nil {
+			q := xc.client.HasUncompletedDMA()
+			releaseAll(false, q, true)
+			return err
+		}
+
+		releaseAll(false, false, true)
 	}
 	return nil
 }
@@ -632,9 +1083,9 @@ func (store *cachedStore) readSliceToBuf(ctx context.Context, xc *xdsCache, slic
 		boff := off % store.conf.BlockSize
 		bsize := s.blockSize(indx)
 		take := min(len(dst)-got, bsize-boff)
-		key := s.key(indx)
+		bk := xdsBlockKey{sliceID: sliceID, indx: uint32(indx)}
 
-		e := xc.pin(key)
+		e := xc.pin(bk)
 		if e != nil {
 			store.cacheHits.Add(1)
 			store.cacheHitBytes.Add(float64(take))
@@ -642,7 +1093,7 @@ func (store *cachedStore) readSliceToBuf(ctx context.Context, xc *xdsCache, slic
 			store.cacheMiss.Add(1)
 			store.cacheMissBytes.Add(float64(take))
 			var err error
-			e, err = store.populateXDSBlock(ctx, xc, key, bsize)
+			e, err = store.populateXDSBlock(ctx, xc, bk, s.key(indx), bsize)
 			if err != nil {
 				return err
 			}

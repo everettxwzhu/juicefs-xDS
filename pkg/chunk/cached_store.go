@@ -72,10 +72,25 @@ func (s *rSlice) blockSize(indx int) int {
 }
 
 func (s *rSlice) key(indx int) string {
+	var buf [64]byte
+	b := append(buf[:0], "chunks/"...)
 	if s.store.conf.HashPrefix {
-		return fmt.Sprintf("chunks/%02X/%v/%v_%v_%v", s.id%256, s.id/1000/1000, s.id, indx, s.blockSize(indx))
+		const hexDigits = "0123456789ABCDEF"
+		h := s.id % 256
+		b = append(b, hexDigits[h>>4], hexDigits[h&0x0F], '/')
+		b = strconv.AppendUint(b, s.id/1000/1000, 10)
+	} else {
+		b = strconv.AppendUint(b, s.id/1000/1000, 10)
+		b = append(b, '/')
+		b = strconv.AppendUint(b, s.id/1000, 10)
 	}
-	return fmt.Sprintf("chunks/%v/%v/%v_%v_%v", s.id/1000/1000, s.id/1000, s.id, indx, s.blockSize(indx))
+	b = append(b, '/')
+	b = strconv.AppendUint(b, s.id, 10)
+	b = append(b, '_')
+	b = strconv.AppendInt(b, int64(indx), 10)
+	b = append(b, '_')
+	b = strconv.AppendInt(b, int64(s.blockSize(indx)), 10)
+	return string(b)
 }
 
 func (s *rSlice) index(off int) int {
@@ -186,7 +201,7 @@ func (s *rSlice) Remove() error {
 		s.store.removePending(key)
 		s.store.bcache.remove(key, true)
 		if s.store.xds != nil {
-			s.store.xds.remove(key)
+			s.store.xds.remove(xdsBlockKey{sliceID: s.id, indx: uint32(i)})
 		}
 	}
 
@@ -1273,18 +1288,18 @@ func (store *cachedStore) FillCache(id uint64, size uint32, parts []Range) error
 	var err error
 	if store.xds != nil {
 		for _, i := range r.blockIndexes(parts) {
-			k := r.key(i)
-			if _, existed := store.xds.exist(k); existed {
+			bk := xdsBlockKey{sliceID: id, indx: uint32(i)}
+			if _, existed := store.xds.exist(bk); existed {
 				continue
 			}
-			bsize := parseObjOrigSize(k)
-			if bsize == 0 || bsize > store.conf.BlockSize {
-				logger.Warnf("Invalid size: %s %d", k, bsize)
+			bsize := r.blockSize(i)
+			if bsize <= 0 || bsize > store.conf.BlockSize {
+				logger.Warnf("Invalid size: %d_%d %d", id, i, bsize)
 				continue
 			}
-			e, eErr := store.populateXDSBlock(context.TODO(), store.xds, k, bsize)
+			e, eErr := store.populateXDSBlock(context.TODO(), store.xds, bk, r.key(i), bsize)
 			if eErr != nil {
-				logger.Warnf("Failed to warm xds key: %s %s", k, eErr)
+				logger.Warnf("Failed to warm xds key: %s %s", r.key(i), eErr)
 				err = eErr
 				continue
 			}
@@ -1323,10 +1338,9 @@ func (store *cachedStore) FillCache(id uint64, size uint32, parts []Range) error
 func (store *cachedStore) EvictCache(id uint64, size uint32, parts []Range) error {
 	r := sliceForRead(id, int(size), store)
 	for _, i := range r.blockIndexes(parts) {
-		k := r.key(i)
-		store.bcache.remove(k, false)
+		store.bcache.remove(r.key(i), false)
 		if store.xds != nil {
-			store.xds.remove(k)
+			store.xds.remove(xdsBlockKey{sliceID: id, indx: uint32(i)})
 		}
 	}
 	return nil
@@ -1337,16 +1351,15 @@ func (store *cachedStore) CheckCache(id uint64, size uint32, parts []Range, hand
 	var loc string
 	var existed bool
 	for _, i := range r.blockIndexes(parts) {
-		k := r.key(i)
 		if store.xds != nil {
-			if loc, existed = store.xds.exist(k); existed {
+			if loc, existed = store.xds.exist(xdsBlockKey{sliceID: id, indx: uint32(i)}); existed {
 				if handler != nil {
 					handler(true, loc, r.blockSize(i))
 				}
 				continue
 			}
 		}
-		loc, existed = store.bcache.exist(k)
+		loc, existed = store.bcache.exist(r.key(i))
 		if handler != nil {
 			handler(existed, loc, r.blockSize(i))
 		}

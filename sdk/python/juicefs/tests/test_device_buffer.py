@@ -223,6 +223,61 @@ class TestDeviceBufferSDK(unittest.TestCase):
         self.assertEqual(captured[1]["cacheSize"], "0")
         self.assertEqual(captured[1]["xdsCacheSize"], "32M")
 
+    def test_pread_device_batch_struct_packing_and_fast_cache(self):
+        buf_a = self.cli_a.register_device_buffer(0x100000, 1 << 20)
+        file_a2 = jfs.File(self.lib, 3, "/a2.bin", "rb", jfs.MODE_READ, 4096, 0, client=self.cli_a)
+        try:
+            reqs = [
+                (self.file_a, 0, buf_a, 0, 4096),
+                (self.file_a, 4096, buf_a, 4096, 8192),
+                (file_a2, 12288, buf_a, 12288, 16384),
+                (self.file_a, 16384, buf_a, 28672, 4096),
+            ]
+            got = self.cli_a.pread_device_batch(reqs)
+            self.assertEqual(got, [4096, 8192, 16384, 4096])
+            with self.assertRaises(ValueError):
+                self.cli_a.pread_device_batch([(self.file_a, -1, buf_a, 0, 4096)])
+        finally:
+            buf_a.close()
+
+    def test_pread_device_aligned_window(self):
+        calls = []
+
+        class RecordingLib(FakeLib):
+            def __init__(self, file_size):
+                super().__init__()
+                self.file_size = file_size
+
+            def jfs_pread_device(self, tid, fd, handle, buf_off, length, file_off):
+                calls.append((file_off.value, buf_off.value, length.value))
+                avail = max(0, self.file_size - file_off.value)
+                return min(length.value, avail)
+
+        rlib = RecordingLib(file_size=40000)
+        cli = FakeClient(rlib, 404)
+        f = jfs.File(rlib, 7, "/st.safetensors", "rb", jfs.MODE_READ, 40000, 0, client=cli)
+        buf = cli.register_device_buffer(0x900000, 65536)
+        try:
+            # Unaligned start 14335, len 12000 -> aligned [12288, 28672) len=16384, pad=2047
+            valid, pad, win = f.pread_device_aligned_window(buf, length=12000, file_offset=14335, buf_offset=0)
+            self.assertEqual((valid, pad, win), (12000, 2047, 16384))
+            self.assertEqual(calls[-1], (12288, 0, 16384))
+
+            # Clamped at EOF (file_size=40000): start 35000, req 10000 -> aligned [32768, 45056) len=12288, pad=2232, n=7232 -> valid=5000
+            valid, pad, win = f.pread_device_aligned_window(buf, length=10000, file_offset=35000, buf_offset=4096)
+            self.assertEqual((valid, pad, win), (5000, 2232, 7232))
+            self.assertEqual(calls[-1], (32768, 4096, 12288))
+
+            # Reject unaligned buf_offset, non-power-of-2 alignment, and oversized window
+            with self.assertRaises(ValueError):
+                f.pread_device_aligned_window(buf, length=4096, file_offset=100, buf_offset=128)
+            with self.assertRaises(ValueError):
+                f.pread_device_aligned_window(buf, length=4096, file_offset=100, alignment=3000)
+            with self.assertRaises(ValueError):
+                f.pread_device_aligned_window(buf, length=65536, file_offset=100, buf_offset=0)
+        finally:
+            buf.close()
+
 
 if __name__ == "__main__":
     unittest.main()

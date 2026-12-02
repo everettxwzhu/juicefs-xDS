@@ -134,7 +134,7 @@ type activeBatch struct {
 	req           *batchReq
 	pending       int
 	unsent        int
-	inQueued      bool
+	inflight      int
 	expiredUnsent bool
 	firstErr      error
 }
@@ -598,7 +598,7 @@ func (c *Client) runLoop() {
 
 	var (
 		pending       opRing
-		queuedBatches []*activeBatch
+		activeBatches []*activeBatch
 		pendingCtrls  []*ctrlReq
 		inflight      = make(map[uint64]inflightEntry, c.maxQD*2)
 		leaked        = make(map[uint64]struct{})
@@ -629,10 +629,14 @@ func (c *Client) runLoop() {
 				finishBatch(q.batch)
 			}
 		}
-		for _, b := range queuedBatches {
-			b.inQueued = false
+		dst := 0
+		for _, b := range activeBatches {
+			if b.pending > 0 {
+				activeBatches[dst] = b
+				dst++
+			}
 		}
-		queuedBatches = queuedBatches[:0]
+		activeBatches = activeBatches[:dst]
 		for _, ctrl := range pendingCtrls {
 			ctrl.done <- err
 		}
@@ -648,6 +652,7 @@ func (c *Client) runLoop() {
 		for id, entry := range inflight {
 			delete(inflight, id)
 			leaked[id] = struct{}{}
+			entry.batch.inflight--
 			if entry.batch.firstErr == nil {
 				entry.batch.firstErr = err
 			}
@@ -691,12 +696,11 @@ func (c *Client) runLoop() {
 				continue
 			}
 			b := &activeBatch{
-				req:      req,
-				pending:  len(req.ops),
-				unsent:   len(req.ops),
-				inQueued: true,
+				req:     req,
+				pending: len(req.ops),
+				unsent:  len(req.ops),
 			}
-			queuedBatches = append(queuedBatches, b)
+			activeBatches = append(activeBatches, b)
 			for i := range req.ops {
 				pending.pushBack(queuedOp{batch: b, op: req.ops[i]})
 			}
@@ -725,16 +729,19 @@ func (c *Client) runLoop() {
 			continue
 		}
 
-		// Enforce deadlines on BOTH active in-flight ops and purely queued pending batches
-		// (so short-timeout queued requests never wait behind long in-flight requests when QD is full).
+		// Enforce deadlines by scanning only activeBatches (typically len==1) instead of
+		// iterating the full O(QD) inflight map on every pump turn, while preserving strict
+		// separation between in-flight timeouts (session fault) and purely queued timeouts.
 		var minDeadline time.Time
-		if faultErr == nil && (len(inflight) > 0 || len(queuedBatches) > 0) {
+		if faultErr == nil && len(activeBatches) > 0 {
 			now := time.Now()
 			var inflightMin time.Time
-			for _, entry := range inflight {
-				dl := entry.batch.req.deadline
-				if inflightMin.IsZero() || dl.Before(inflightMin) {
-					inflightMin = dl
+			for _, b := range activeBatches {
+				if b.inflight > 0 {
+					dl := b.req.deadline
+					if inflightMin.IsZero() || dl.Before(inflightMin) {
+						inflightMin = dl
+					}
 				}
 			}
 			if !inflightMin.IsZero() && !now.Before(inflightMin) {
@@ -742,31 +749,29 @@ func (c *Client) runLoop() {
 			} else {
 				minDeadline = inflightMin
 				dst := 0
-				for _, b := range queuedBatches {
-					if b.unsent == 0 {
-						b.inQueued = false
+				for _, b := range activeBatches {
+					if b.pending == 0 {
 						continue
 					}
-					if !now.Before(b.req.deadline) {
+					if b.inflight == 0 && b.unsent > 0 && !now.Before(b.req.deadline) {
 						b.expiredUnsent = true
 						if b.firstErr == nil {
 							b.firstErr = ErrTimeout
 						}
 						b.pending -= b.unsent
 						b.unsent = 0
-						b.inQueued = false
 						if b.pending == 0 {
 							finishBatch(b)
+							continue
 						}
-						continue
 					}
-					if minDeadline.IsZero() || b.req.deadline.Before(minDeadline) {
+					if b.unsent > 0 && (minDeadline.IsZero() || b.req.deadline.Before(minDeadline)) {
 						minDeadline = b.req.deadline
 					}
-					queuedBatches[dst] = b
+					activeBatches[dst] = b
 					dst++
 				}
-				queuedBatches = queuedBatches[:dst]
+				activeBatches = activeBatches[:dst]
 			}
 		}
 
@@ -871,10 +876,6 @@ func (c *Client) runLoop() {
 		for i := len(retry) - 1; i >= 0; i-- {
 			q := retry[i]
 			q.batch.unsent++
-			if !q.batch.inQueued {
-				q.batch.inQueued = true
-				queuedBatches = append(queuedBatches, q.batch)
-			}
 			pending.pushFront(q)
 		}
 		if nDone < 0 {
@@ -933,6 +934,7 @@ func (c *Client) pumpOnce(
 				batch:         q.batch,
 				expectedBytes: uint64(submitOps[i].size),
 			}
+			q.batch.inflight++
 			continue
 		}
 		if rc == -int(syscall.EAGAIN) || rc == -int(syscall.ENOSPC) {
@@ -962,6 +964,7 @@ func (c *Client) pumpOnce(
 				continue
 			}
 			delete(inflight, reqID)
+			entry.batch.inflight--
 
 			if res.status != 0 {
 				if entry.batch.firstErr == nil {
