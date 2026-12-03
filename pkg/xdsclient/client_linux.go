@@ -301,12 +301,15 @@ func Connect(cfg Config) (*Client, error) {
 		rank_id:               C.uint32_t(cfg.Rank),
 		world_size:            C.uint32_t(cfg.WorldSize),
 		required_capabilities: C.uint64_t(reqCaps),
-		control_timeout_ms:    C.uint32_t(defaultTimeout / time.Millisecond),
 	}
 
 	var raw *C.xds_client_t
 	if rc := C.xds_client_connect_ex(&opts, &raw); rc != 0 {
 		return nil, xdsErr("connect", int(rc))
+	}
+	if rc := C.xds_client_set_control_timeout(raw, C.uint32_t(defaultTimeout/time.Millisecond)); rc != 0 {
+		C.xds_client_close(raw)
+		return nil, xdsErr("set_control_timeout", int(rc))
 	}
 
 	var cmeta C.struct_xds_client_metadata
