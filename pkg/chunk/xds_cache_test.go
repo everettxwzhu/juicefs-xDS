@@ -55,6 +55,9 @@ type fakeXDSTransport struct {
 	leakedDMA    atomic.Bool
 	failNextExec bool
 	allocErr     error
+	allocBlockCh chan struct{}
+	allocStarted chan struct{}
+	closeCalled  atomic.Bool
 	recordedOps  []xdsclient.IOOp
 }
 
@@ -105,7 +108,11 @@ func (f *fakeXDSTransport) triggerFault(err error) {
 	f.faultOnce.Do(func() { close(f.faultCh) })
 }
 func (f *fakeXDSTransport) HasUncompletedDMA() bool { return f.leakedDMA.Load() }
-func (f *fakeXDSTransport) Close() error            { return nil }
+func (f *fakeXDSTransport) AbortControl()           {}
+func (f *fakeXDSTransport) Close() error {
+	f.closeCalled.Store(true)
+	return nil
+}
 
 func (f *fakeXDSTransport) RegisterDeviceBuffer(devPtr uintptr, size uint64) (uint64, error) {
 	f.mu.Lock()
@@ -144,6 +151,20 @@ func (f *fakeXDSTransport) UnregisterDeviceBuffer(bufRef uint64) error {
 }
 
 func (f *fakeXDSTransport) AllocCPUBuffer(size uint64) (*xdsclient.CPUBuffer, error) {
+	f.mu.Lock()
+	blockCh := f.allocBlockCh
+	startedCh := f.allocStarted
+	f.mu.Unlock()
+	if blockCh != nil {
+		if startedCh != nil {
+			select {
+			case startedCh <- struct{}{}:
+			default:
+			}
+		}
+		<-blockCh
+		return nil, xdsclient.ErrTimeout
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.allocErr != nil {
@@ -2127,5 +2148,61 @@ func TestXDSExactSizeUnalignedBufferAndPaddedArena(t *testing.T) {
 		if arena[i] != 0xC9 {
 			t.Fatalf("padded arena corrupted sentinel at %d: got 0x%02x want 0xC9", i, arena[i])
 		}
+	}
+}
+
+// TestXDSCacheCloseDoesNotHangWhenAllocCPUBufferStalls reproduces Go Bug #3-2:
+// If a goroutine is blocked inside AllocCPUBuffer on a stalled control socket, xdsCache.close()
+// must NOT deadlock in cpuWG.Wait() before invoking underlying client.Close().
+func TestXDSCacheCloseDoesNotHangWhenAllocCPUBufferStalls(t *testing.T) {
+	const blockSize = 64 << 10
+	store, tr := newTestXDSCachedStore(t, "none", blockSize, 1024<<10, 2)
+	xc := store.xds
+
+	// Exhaust all 4 preallocated CPU buffers so the next acquireCPUBuf calls AllocCPUBuffer.
+	held := make([]*xdsCPUBuf, 0, defaultXDSPrealloc)
+	for i := 0; i < defaultXDSPrealloc; i++ {
+		b, err := xc.acquireCPUBuf(context.Background())
+		if err != nil {
+			t.Fatalf("acquire prealloc %d: %v", i, err)
+		}
+		held = append(held, b)
+	}
+
+	blockCh := make(chan struct{})
+	startedCh := make(chan struct{}, 1)
+	defer close(blockCh)
+	tr.mu.Lock()
+	tr.allocBlockCh = blockCh
+	tr.allocStarted = startedCh
+	tr.mu.Unlock()
+
+	allocDone := make(chan error, 1)
+	go func() {
+		b, err := xc.acquireCPUBuf(context.Background())
+		if b != nil {
+			b.release()
+		}
+		allocDone <- err
+	}()
+	<-startedCh
+
+	// Release all actually-acquired CPU buffers; only the blocked AllocCPUBuffer RPC remains.
+	for _, b := range held {
+		b.release()
+	}
+
+	closeDone := make(chan error, 1)
+	go func() {
+		closeDone <- store.Close()
+	}()
+
+	select {
+	case <-closeDone:
+		if !tr.closeCalled.Load() {
+			t.Fatal("store.Close() returned without calling underlying xds client Close()")
+		}
+	case <-time.After(300 * time.Millisecond):
+		t.Fatal("store.Close() hung in cpuWG.Wait() while AllocCPUBuffer was stalled; client.Close() never called")
 	}
 }

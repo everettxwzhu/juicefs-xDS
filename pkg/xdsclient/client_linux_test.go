@@ -710,4 +710,51 @@ func TestDispatcherHungControlDoesNotHangCloseOrIO(t *testing.T) {
 			t.Fatal("expected stalled direct call Close timeout to fault session and retain quarantine")
 		}
 	})
+
+	t.Run("close_timeout_wakes_inflight_execops", func(t *testing.T) {
+		var (
+			mu          sync.Mutex
+			nextID      uint64
+			submittedCh = make(chan struct{}, 1)
+		)
+		pump := func(submitOps []testPumpOp, _ []testPumpResult, waitUs uint32) int {
+			mu.Lock()
+			for i := range submitOps {
+				nextID++
+				submitOps[i].SubmitRC = 0
+				submitOps[i].RequestID = nextID
+				select {
+				case submittedCh <- struct{}{}:
+				default:
+				}
+			}
+			mu.Unlock()
+			if waitUs > 0 {
+				time.Sleep(time.Duration(waitUs) * time.Microsecond)
+			}
+			return 0
+		}
+		c := newTestDispatcherClient(4, pump)
+		c.setTestCloseHook(15*time.Millisecond, func() {})
+
+		ioDone := make(chan error, 1)
+		go func() {
+			// I/O timeout (500ms) > closeTimeout (15ms), matching default 30s vs 6s ratio.
+			ioDone <- c.ExecOps([]IOOp{{Kind: OpRead, BlobHandle: 1, BufferRef: 1, Size: 4096}}, 500*time.Millisecond)
+		}()
+		<-submittedCh
+
+		err := c.Close()
+		if !errors.Is(err, ErrTimeout) {
+			t.Fatalf("expected Close to return ErrTimeout, got %v", err)
+		}
+		select {
+		case ioErr := <-ioDone:
+			if !errors.Is(ioErr, ErrTimeout) {
+				t.Fatalf("expected in-flight ExecOps to wake with ErrTimeout after Close timeout, got %v", ioErr)
+			}
+		case <-time.After(150 * time.Millisecond):
+			t.Fatal("in-flight ExecOps remained hung after Close timed out")
+		}
+	})
 }

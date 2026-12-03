@@ -49,6 +49,7 @@ type xdsTransport interface {
 	Faulted() error
 	FaultCh() <-chan struct{}
 	HasUncompletedDMA() bool
+	AbortControl()
 	Close() error
 	RegisterDeviceBuffer(devPtr uintptr, size uint64) (uint64, error)
 	UnregisterDeviceBuffer(bufRef uint64) error
@@ -154,6 +155,7 @@ type xdsCache struct {
 	decompSem     chan struct{} // bounds concurrent CPU decompression to GOMAXPROCS while allowing up to 64 network downloads
 	cpuMu         sync.Mutex
 	cpuAll        []*xdsCPUBuf
+	cpuAllocating int // guarded by cpuMu; active in-flight AllocCPUBuffer calls (not holding cpuWG)
 	cpuPoolCap    int // immutable initial max capacity
 	cpuAllocLimit int // guarded by cpuMu; shrinks gracefully if hugepage alloc hits ENOMEM
 	closeMu       sync.RWMutex
@@ -372,25 +374,37 @@ func (c *xdsCache) acquireCPUBuf(ctx context.Context) (*xdsCPUBuf, error) {
 	if err := c.client.Faulted(); err != nil {
 		return nil, err
 	}
+
+	// Fast path: borrow an already-allocated buffer; cpuWG tracks only active mapped-buffer users.
 	c.closeMu.RLock()
 	if c.closed.Load() {
 		c.closeMu.RUnlock()
 		return nil, xdsclient.ErrClosed
 	}
-	c.cpuWG.Add(1)
-	c.closeMu.RUnlock()
-
 	select {
 	case b := <-c.cpuPool:
+		c.cpuWG.Add(1)
+		c.closeMu.RUnlock()
 		b.refs.Store(1)
 		return b, nil
 	default:
 	}
+	c.closeMu.RUnlock()
 
+	// Allocate without holding cpuMu or cpuWG so a stalled AllocCPUBuffer RPC never deadlocks Close().
+	canAlloc := false
 	c.cpuMu.Lock()
-	if !c.closed.Load() && len(c.cpuAll) < c.cpuAllocLimit {
+	if !c.closed.Load() && len(c.cpuAll)+c.cpuAllocating < c.cpuAllocLimit {
+		c.cpuAllocating++
+		canAlloc = true
+	}
+	c.cpuMu.Unlock()
+
+	if canAlloc {
 		raw, err := c.client.AllocCPUBuffer(c.slotSize)
 		if err != nil {
+			c.cpuMu.Lock()
+			c.cpuAllocating--
 			// If hugepages are exhausted while existing buffers are still circulating in a healthy
 			// session, gracefully cap the pool size and wait for a returned buffer instead of failing.
 			if len(c.cpuAll) > 0 && !c.closed.Load() && c.client.Faulted() == nil && !c.client.HasUncompletedDMA() {
@@ -398,35 +412,52 @@ func (c *xdsCache) acquireCPUBuf(ctx context.Context) (*xdsCPUBuf, error) {
 				c.cpuMu.Unlock()
 			} else {
 				c.cpuMu.Unlock()
-				c.cpuWG.Done()
 				return nil, err
 			}
 		} else {
 			b := &xdsCPUBuf{buf: raw, cache: c}
-			b.refs.Store(1)
+			c.closeMu.RLock()
+			if c.closed.Load() {
+				c.closeMu.RUnlock()
+				c.cpuMu.Lock()
+				c.cpuAllocating--
+				c.cpuMu.Unlock()
+				if !c.client.HasUncompletedDMA() {
+					_ = c.client.FreeCPUBuffer(raw)
+				}
+				return nil, xdsclient.ErrClosed
+			}
+			c.cpuWG.Add(1)
+			c.closeMu.RUnlock()
+
+			c.cpuMu.Lock()
+			c.cpuAllocating--
 			c.cpuAll = append(c.cpuAll, b)
 			c.cpuMu.Unlock()
+			b.refs.Store(1)
 			return b, nil
 		}
-	} else {
-		c.cpuMu.Unlock()
 	}
 
 	select {
 	case b := <-c.cpuPool:
+		c.closeMu.RLock()
+		if c.closed.Load() {
+			c.closeMu.RUnlock()
+			return nil, xdsclient.ErrClosed
+		}
+		c.cpuWG.Add(1)
+		c.closeMu.RUnlock()
 		b.refs.Store(1)
 		return b, nil
 	case <-c.client.FaultCh():
-		c.cpuWG.Done()
 		if err := c.client.Faulted(); err != nil {
 			return nil, err
 		}
 		return nil, xdsclient.ErrTimeout
 	case <-c.closeCh:
-		c.cpuWG.Done()
 		return nil, xdsclient.ErrClosed
 	case <-ctx.Done():
-		c.cpuWG.Done()
 		return nil, ctx.Err()
 	}
 }
@@ -524,7 +555,16 @@ func (c *xdsCache) closeResources(closeClient bool) error {
 	c.used = 0
 	c.mu.Unlock()
 
-	// Wait for all active CPU buffer users (including timed-out background downloads,
+	// If any AllocCPUBuffer RPC is currently in flight on the control socket, interrupt it so
+	// native control_mutex unwinds before Close(); cpuWG tracks only active mapped-buffer users.
+	c.cpuMu.Lock()
+	allocInflight := c.cpuAllocating > 0
+	c.cpuMu.Unlock()
+	if allocInflight || c.client.Faulted() != nil {
+		c.client.AbortControl()
+	}
+
+	// Wait for all active mapped CPU buffer users (including timed-out background downloads,
 	// staging copies, and CPU block reads) to finish before unmapping shared CPU buffers.
 	c.cpuWG.Wait()
 
@@ -533,14 +573,16 @@ func (c *xdsCache) closeResources(closeClient bool) error {
 	c.cpuAll = nil
 	c.cpuMu.Unlock()
 
-	for _, b := range cpuBufs {
-		if b.quarantined.Load() {
-			continue
+	if !allocInflight {
+		for _, b := range cpuBufs {
+			if b.quarantined.Load() {
+				continue
+			}
+			_ = c.client.FreeCPUBuffer(b.buf)
 		}
-		_ = c.client.FreeCPUBuffer(b.buf)
-	}
-	for _, h := range blobs {
-		_ = c.client.ReleaseBlob(h)
+		for _, h := range blobs {
+			_ = c.client.ReleaseBlob(h)
+		}
 	}
 	if closeClient {
 		return c.client.Close()

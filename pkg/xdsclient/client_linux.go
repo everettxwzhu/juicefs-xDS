@@ -246,6 +246,7 @@ type Client struct {
 	maxQD          int
 	pumpFn         pumpFunc
 	closeFn        func(raw *C.xds_client_t)
+	abortFn        func()
 	closeTimeout   time.Duration
 	ctrlTimeout    time.Duration
 	closeMu        sync.Mutex
@@ -255,6 +256,7 @@ type Client struct {
 	closeErr       error
 	closed         atomic.Bool
 	rawLeaked      atomic.Bool
+	closeTimedOut  atomic.Bool
 	leakedDMA      atomic.Int32
 
 	// Atomic submission gate: guarantees Close never orphans queued requests.
@@ -299,6 +301,7 @@ func Connect(cfg Config) (*Client, error) {
 		rank_id:               C.uint32_t(cfg.Rank),
 		world_size:            C.uint32_t(cfg.WorldSize),
 		required_capabilities: C.uint64_t(reqCaps),
+		control_timeout_ms:    C.uint32_t(defaultTimeout / time.Millisecond),
 	}
 
 	var raw *C.xds_client_t
@@ -400,6 +403,20 @@ func (c *Client) endDirectCall() {
 	c.closeMu.Unlock()
 }
 
+// AbortControl interrupts any blocked native control-socket RPC via xds_client_abort so
+// stalled RegisterDeviceBuffer / AllocCPUBuffer / UnregisterDeviceBuffer calls unwind promptly.
+func (c *Client) AbortControl() {
+	c.closeMu.Lock()
+	abortFn := c.abortFn
+	if abortFn == nil && c.raw != nil {
+		C.xds_client_abort(c.raw)
+	}
+	c.closeMu.Unlock()
+	if abortFn != nil {
+		abortFn()
+	}
+}
+
 // Close atomically closes submission intake, drains or fails all accepted requests cleanly,
 // stops the dispatcher loop, waits for active direct control calls, and disconnects from
 // xds_service under one overall bounded timeout so a silent peer on the control socket cannot
@@ -417,9 +434,11 @@ func (c *Client) Close() error {
 		c.signalWake()
 
 		failTimeout := func() {
+			c.AbortControl()
 			c.rawLeaked.Store(true)
 			c.leakedDMA.Add(1)
 			c.setFault(ErrTimeout)
+			c.signalWake()
 			c.closeErr = fmt.Errorf("xds close: %w", ErrTimeout)
 		}
 
@@ -443,12 +462,13 @@ func (c *Client) Close() error {
 		}
 
 		// Phase 2: Wait for active direct control calls (RegisterDeviceBuffer / AllocCPUBuffer)
-		// to return before touching c.raw, bounded by the same overall close budget.
+		// to return before touching c.raw, aborting native control waits if any are still active.
 		c.closeMu.Lock()
 		if c.directInflight > 0 {
 			ch := make(chan struct{})
 			c.directDoneCh = ch
 			c.closeMu.Unlock()
+			c.AbortControl()
 			rem := time.Until(deadline)
 			if rem <= 0 {
 				failTimeout()
@@ -500,6 +520,9 @@ func (c *Client) Close() error {
 			case <-timer.C:
 				failTimeout()
 			}
+		}
+		if c.closeErr == nil && c.closeTimedOut.Load() {
+			c.closeErr = fmt.Errorf("xds close: %w", ErrTimeout)
 		}
 	})
 	return c.closeErr
@@ -794,15 +817,20 @@ func (c *Client) runLoop() {
 		// Drain newly arrived requests and shutdown/fault state atomically.
 		c.inMu.Lock()
 		stopping = c.stopping
-		if faultErr == nil && c.faultErr != nil {
-			faultErr = c.faultErr
-		}
+		stopDeadline := c.stopDeadline
+		extFault := c.faultErr
 		reqs := c.inReqs
 		c.inReqs = nil
 		ctrls := c.inCtrls
 		c.inCtrls = nil
 		c.clearWake()
 		c.inMu.Unlock()
+
+		// If Close() or another path poisoned the session externally, transition via enterFault
+		// so every in-flight ExecOps and queued control caller is woken instead of stranded.
+		if faultErr == nil && extFault != nil {
+			enterFault(extFault)
+		}
 
 		for _, req := range reqs {
 			if faultErr != nil {
@@ -880,9 +908,10 @@ func (c *Client) runLoop() {
 					}
 					rem := time.Until(waitDL)
 					if rem <= 0 {
-						// Stalled control RPC exceeded deadline: quarantine c.raw permanently so
-						// Close() never frees it while C is blocked, fault session, and unblock
-						// both ctrl and in-flight/queued ExecOps callers cleanly.
+						// Stalled control RPC exceeded deadline: abort native control wait,
+						// quarantine c.raw so Close() never frees it while C is blocked,
+						// fault session, and unblock ctrl + all in-flight/queued ExecOps callers.
+						c.AbortControl()
 						c.rawLeaked.Store(true)
 						enterFault(ErrTimeout)
 						ctrl.done <- ErrTimeout
@@ -897,10 +926,12 @@ func (c *Client) runLoop() {
 						done = true
 					case <-c.notifyCh:
 						timer.Stop()
+						abortNow := false
 						c.inMu.Lock()
 						if c.stopping {
 							stopping = true
 							if stopDL.IsZero() {
+								abortNow = true
 								if !c.stopDeadline.IsZero() {
 									stopDL = c.stopDeadline
 								} else {
@@ -909,6 +940,9 @@ func (c *Client) runLoop() {
 							}
 						}
 						c.inMu.Unlock()
+						if abortNow {
+							c.AbortControl()
+						}
 					case <-timer.C:
 					}
 					if done {
@@ -936,6 +970,12 @@ func (c *Client) runLoop() {
 					if inflightMin.IsZero() || dl.Before(inflightMin) {
 						inflightMin = dl
 					}
+				}
+			}
+			if stopping && !stopDeadline.IsZero() && !inflightMin.IsZero() && stopDeadline.Before(inflightMin) {
+				inflightMin = stopDeadline
+				if !now.Before(stopDeadline) {
+					c.closeTimedOut.Store(true)
 				}
 			}
 			if !inflightMin.IsZero() && !now.Before(inflightMin) {
