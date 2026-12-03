@@ -45,6 +45,7 @@ type fakeDeviceChunkStore struct {
 	registered  map[uint64][]byte
 	batchCalls  atomic.Int64
 	closed      atomic.Bool
+	injectErr   error
 }
 
 func newFakeDeviceChunkStore(base chunk.ChunkStore) *fakeDeviceChunkStore {
@@ -100,6 +101,12 @@ func (s *fakeDeviceChunkStore) UnregisterDeviceBuffer(buf *chunk.DeviceBuffer) e
 
 func (s *fakeDeviceChunkStore) ReadDeviceBatch(ctx context.Context, reqs []chunk.DeviceReadReq) error {
 	s.batchCalls.Add(1)
+	s.mu.Lock()
+	inj := s.injectErr
+	s.mu.Unlock()
+	if inj != nil {
+		return inj
+	}
 	for _, r := range reqs {
 		if r.Len <= 0 {
 			continue
@@ -127,7 +134,7 @@ func (s *fakeDeviceChunkStore) ReadDeviceBatch(ctx context.Context, reqs []chunk
 			sub.Release()
 			if n == 0 && err != nil {
 				p.Release()
-				return err
+				return &chunk.DeviceSourceReadError{SliceID: r.SliceID, Err: err, Retryable: true}
 			}
 			got += n
 		}
@@ -525,5 +532,155 @@ func TestDeviceBatchFragmentedBinarySearchAndMultiFile(t *testing.T) {
 		if mCounts[i] != 4096 || !bytes.Equal(vram[i*4096:(i+1)*4096], bytes.Repeat([]byte{byte(i + 1)}, 4096)) {
 			t.Fatalf("parallel cold meta file %d mismatch", i)
 		}
+	}
+}
+
+type staleSliceMeta struct {
+	meta.Meta
+	mu          sync.Mutex
+	targetIno   Ino
+	staleSlice  meta.Slice
+	invalidated atomic.Int64
+	staleActive bool
+}
+
+func (m *staleSliceMeta) Read(ctx meta.Context, inode Ino, indx uint32, slices *[]meta.Slice) syscall.Errno {
+	m.mu.Lock()
+	active := m.staleActive && inode == m.targetIno && indx == 0
+	stale := m.staleSlice
+	m.mu.Unlock()
+	if active {
+		*slices = []meta.Slice{stale}
+		return 0
+	}
+	return m.Meta.Read(ctx, inode, indx, slices)
+}
+
+func (m *staleSliceMeta) InvalidateChunkCache(ctx meta.Context, inode Ino, indx uint32) syscall.Errno {
+	m.invalidated.Add(1)
+	m.mu.Lock()
+	if inode == m.targetIno && indx == 0 {
+		m.staleActive = false
+	}
+	m.mu.Unlock()
+	return m.Meta.InvalidateChunkCache(ctx, inode, indx)
+}
+
+// TestDeviceReadStaleSliceInvalidatesAndRetries verifies P2 #4:
+//  1. PreadDevice and PreadDeviceBatch invalidate chunk metadata cache and retry on stale slices
+//     (matching standard vfs reader recovery after compaction deletes old slice objects).
+//  2. Non-retryable DMA errors (e.g. DMA timeout) must NEVER invalidate chunk cache or retry.
+func TestDeviceReadStaleSliceInvalidatesAndRetries(t *testing.T) {
+	baseMeta := meta.NewClient("memkv://", nil)
+	format := &meta.Format{
+		Name:      "staletest",
+		BlockSize: 64,
+		Capacity:  1 << 30,
+	}
+	if err := baseMeta.Init(format, true); err != nil {
+		t.Fatalf("meta init: %v", err)
+	}
+	sm := &staleSliceMeta{Meta: baseMeta}
+	conf := vfs.Config{
+		Meta: meta.DefaultConf(),
+		Chunk: &chunk.Config{
+			BlockSize:   format.BlockSize << 10,
+			MaxUpload:   4,
+			MaxDownload: 16,
+			BufferSize:  64 << 20,
+		},
+		DirEntryTimeout: 100 * time.Millisecond,
+		EntryTimeout:    100 * time.Millisecond,
+		AttrTimeout:     100 * time.Millisecond,
+	}
+	conf.Chunk.SelfCheck("fs-stale-test")
+	objStore, err := object.CreateStorage("mem", "", "", "", "")
+	if err != nil {
+		t.Fatalf("object storage: %v", err)
+	}
+	devStore := newFakeDeviceChunkStore(chunk.NewCachedStore(objStore, *conf.Chunk, nil))
+	jfs, err := NewFileSystem(&conf, sm, devStore, nil)
+	if err != nil {
+		t.Fatalf("NewFileSystem: %v", err)
+	}
+
+	ctx := meta.NewContext(1, 0, []uint32{0})
+	payload := bytes.Repeat([]byte{0x6B}, 4096)
+	wf, eno := jfs.Create(ctx, "/compacted.bin", 0666, 022)
+	if eno != 0 {
+		t.Fatalf("create: %s", eno)
+	}
+	if _, eno := wf.Write(ctx, payload); eno != 0 {
+		t.Fatalf("write: %s", eno)
+	}
+	_ = wf.Close(ctx)
+
+	rf, eno := jfs.Open(ctx, "/compacted.bin", vfs.MODE_MASK_R)
+	if eno != 0 {
+		t.Fatalf("open: %s", eno)
+	}
+	defer rf.Close(ctx)
+
+	vram, ptr := devStore.allocVRAM(8192)
+	buf, eno := jfs.RegisterDeviceBuffer(ptr, uint64(len(vram)))
+	if eno != 0 {
+		t.Fatalf("RegisterDeviceBuffer: %s", eno)
+	}
+	defer jfs.UnregisterDeviceBuffer(buf)
+
+	// 1. PreadDevice recovers after stale slice triggers InvalidateChunkCache + retry.
+	sm.mu.Lock()
+	sm.targetIno = rf.inode
+	sm.staleSlice = meta.Slice{Id: 999999, Size: 4096, Off: 0, Len: 4096}
+	sm.staleActive = true
+	sm.mu.Unlock()
+	sm.invalidated.Store(0)
+	clear(vram)
+
+	n, err := rf.PreadDevice(ctx, buf, 0, 4096, 0)
+	if err != nil || n != 4096 {
+		t.Fatalf("PreadDevice stale slice recovery failed: n=%d err=%v", n, err)
+	}
+	if !bytes.Equal(vram[:4096], payload) {
+		t.Fatal("PreadDevice recovered payload mismatch")
+	}
+	if sm.invalidated.Load() != 1 {
+		t.Fatalf("expected 1 chunk cache invalidation on PreadDevice, got %d", sm.invalidated.Load())
+	}
+
+	// 2. PreadDeviceBatch also recovers cleanly after stale slice triggers InvalidateChunkCache + retry.
+	sm.mu.Lock()
+	sm.staleActive = true
+	sm.mu.Unlock()
+	sm.invalidated.Store(0)
+	clear(vram)
+
+	counts, eno := jfs.PreadDeviceBatch(ctx, []DeviceFileReadReq{{
+		File: rf, Buf: buf, DstOff: 0, Len: 4096, FileOff: 0,
+	}})
+	if eno != 0 || len(counts) != 1 || counts[0] != 4096 {
+		t.Fatalf("PreadDeviceBatch stale slice recovery failed: counts=%v eno=%s", counts, eno)
+	}
+	if !bytes.Equal(vram[:4096], payload) {
+		t.Fatal("PreadDeviceBatch recovered payload mismatch")
+	}
+	if sm.invalidated.Load() != 1 {
+		t.Fatalf("expected 1 chunk cache invalidation on PreadDeviceBatch, got %d", sm.invalidated.Load())
+	}
+
+	// 3. Non-retryable DMA error (e.g. ETIMEDOUT) must NOT invalidate chunk cache or retry.
+	sm.invalidated.Store(0)
+	beforeCalls := devStore.batchCalls.Load()
+	devStore.mu.Lock()
+	devStore.injectErr = syscall.ETIMEDOUT
+	devStore.mu.Unlock()
+	if _, err := rf.PreadDevice(ctx, buf, 0, 4096, 0); err != syscall.ETIMEDOUT {
+		t.Fatalf("expected ETIMEDOUT for DMA failure, got %v", err)
+	}
+	if sm.invalidated.Load() != 0 {
+		t.Fatalf("non-retryable DMA error must not invalidate chunk cache, got %d", sm.invalidated.Load())
+	}
+	if got := devStore.batchCalls.Load() - beforeCalls; got != 1 {
+		t.Fatalf("non-retryable DMA error must not retry, got %d attempts", got)
 	}
 }

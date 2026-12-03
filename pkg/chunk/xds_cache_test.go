@@ -59,6 +59,7 @@ type fakeXDSTransport struct {
 	allocStarted chan struct{}
 	closeCalled  atomic.Bool
 	recordedOps  []xdsclient.IOOp
+	onAfterExec  func(ops []xdsclient.IOOp)
 }
 
 func newFakeXDSTransport(blobSize, ioUnit uint64, blobCount int) *fakeXDSTransport {
@@ -215,17 +216,20 @@ func (f *fakeXDSTransport) ExecOps(ops []xdsclient.IOOp, timeout time.Duration) 
 		time.Sleep(f.ioDelay)
 	}
 	f.mu.Lock()
-	defer f.mu.Unlock()
 	if f.failNextExec {
 		f.failNextExec = false
 		f.leakedDMA.Store(true)
 		f.faultErr = xdsclient.ErrTimeout
 		f.faultOnce.Do(func() { close(f.faultCh) })
+		f.mu.Unlock()
 		return xdsclient.ErrTimeout
 	}
 	if f.faultErr != nil {
-		return f.faultErr
+		err := f.faultErr
+		f.mu.Unlock()
+		return err
 	}
+	hook := f.onAfterExec
 	for _, op := range ops {
 		cp := op
 		if len(op.Slices) > 0 {
@@ -237,21 +241,26 @@ func (f *fakeXDSTransport) ExecOps(ops []xdsclient.IOOp, timeout time.Duration) 
 	for _, op := range ops {
 		blob, ok := f.blobs[op.BlobHandle]
 		if !ok {
+			f.mu.Unlock()
 			return syscall.EPERM
 		}
 		if op.BlobOffset%u != 0 {
+			f.mu.Unlock()
 			return syscall.EINVAL
 		}
 		switch op.Kind {
 		case xdsclient.OpRead, xdsclient.OpWrite:
 			if op.Size == 0 || op.Size%u != 0 || op.BufferOffset%u != 0 {
+				f.mu.Unlock()
 				return syscall.EINVAL
 			}
 			buf, ok := f.buffers[op.BufferRef]
 			if !ok {
+				f.mu.Unlock()
 				return syscall.EPERM
 			}
 			if op.BlobOffset+op.Size > uint64(len(blob)) || op.BufferOffset+op.Size > uint64(len(buf)) {
+				f.mu.Unlock()
 				return syscall.EINVAL
 			}
 			if op.Kind == xdsclient.OpRead {
@@ -264,21 +273,29 @@ func (f *fakeXDSTransport) ExecOps(ops []xdsclient.IOOp, timeout time.Duration) 
 			srcOff := op.BlobOffset
 			for _, s := range op.Slices {
 				if s.Length == 0 || s.Length%u != 0 || s.Offset%u != 0 {
+					f.mu.Unlock()
 					return syscall.EINVAL
 				}
 				buf, ok := f.buffers[s.BufferRef]
 				if !ok {
+					f.mu.Unlock()
 					return syscall.EPERM
 				}
 				if srcOff+s.Length > uint64(len(blob)) || s.Offset+s.Length > uint64(len(buf)) {
+					f.mu.Unlock()
 					return syscall.EINVAL
 				}
 				copy(buf[s.Offset:s.Offset+s.Length], blob[srcOff:srcOff+s.Length])
 				srcOff += s.Length
 			}
 		default:
+			f.mu.Unlock()
 			return syscall.EINVAL
 		}
+	}
+	f.mu.Unlock()
+	if hook != nil {
+		hook(ops)
 	}
 	return nil
 }
@@ -2017,6 +2034,116 @@ func TestXDSConcurrentAndAliasedRMWPreservesAllUpdates(t *testing.T) {
 			}
 		}
 	})
+
+	// 4. Deterministic P1 regression: shifted alias RMW [P+512, P+4608) updating 1 byte at P+4096
+	//    racing against a non-overlapping concurrent aligned read updating [P, P+4096).
+	//    Covers both batched RMW (execRMWBatch) and serial RMW (writeDeviceSubSectorRMW).
+	for _, serialRMW := range []bool{false, true} {
+		name := "concurrent_aligned_read_vs_shifted_alias_rmw_batch"
+		if serialRMW {
+			name = "concurrent_aligned_read_vs_shifted_alias_rmw_serial"
+		}
+		t.Run(name, func(t *testing.T) {
+			store, tr := newTestXDSCachedStore(t, "none", blockSize, 1024<<10, 4)
+			defer store.Close()
+
+			payloadB := bytes.Repeat([]byte{0x55}, blockSize)
+			writeTestSlice(t, store, 2005, payloadB)
+
+			vram, basePtr := tr.allocVRAM(2 * ioUnit)
+			for i := range vram {
+				vram[i] = 0xA7
+			}
+			bufA, err := store.RegisterDeviceBuffer(basePtr, 2*ioUnit)
+			if err != nil {
+				t.Fatalf("register bufA: %v", err)
+			}
+			defer store.UnregisterDeviceBuffer(bufA)
+			bufB, err := store.RegisterDeviceBuffer(basePtr+512, ioUnit)
+			if err != nil {
+				t.Fatalf("register bufB: %v", err)
+			}
+			defer store.UnregisterDeviceBuffer(bufB)
+
+			// Warm slice 2005 into xDS cache so RMW enters its save/patch/writeback immediately.
+			warmVRAM, warmPtr := tr.allocVRAM(blockSize)
+			warmBuf, err := store.RegisterDeviceBuffer(warmPtr, blockSize)
+			if err != nil {
+				t.Fatalf("register warmBuf: %v", err)
+			}
+			defer store.UnregisterDeviceBuffer(warmBuf)
+			if err := store.ReadDeviceBatch(context.Background(), []DeviceReadReq{{
+				SliceID: 2005, SliceLen: blockSize, SliceOff: 0, Len: blockSize, Dst: warmBuf, DstOff: 0,
+			}}); err != nil {
+				t.Fatalf("warm read: %v", err)
+			}
+			_ = warmVRAM
+
+			rmwSaved := make(chan struct{}, 1)
+			var once sync.Once
+			tr.mu.Lock()
+			tr.onAfterExec = func(ops []xdsclient.IOOp) {
+				if len(ops) > 0 && ops[0].Kind == xdsclient.OpWrite && ops[0].BufferRef == bufB.Ref {
+					once.Do(func() { close(rmwSaved) })
+					// Pause mid-RMW (after saving [P+512, P+4608) and before writeback).
+					// Without unified physical-range RWMutex, bufA's aligned read runs here and
+					// gets silently clobbered when bufB writes back old 0xA7 bytes!
+					time.Sleep(20 * time.Millisecond)
+				}
+			}
+			tr.mu.Unlock()
+			defer func() {
+				tr.mu.Lock()
+				tr.onAfterExec = nil
+				tr.mu.Unlock()
+			}()
+
+			errCh := make(chan error, 2)
+			var wg sync.WaitGroup
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				if serialRMW {
+					errCh <- store.xds.writeDeviceSubSectorRMW(context.Background(), bufB, 3584, []byte{0x55})
+				} else {
+					errCh <- store.ReadDeviceBatch(context.Background(), []DeviceReadReq{{
+						SliceID: 2005, SliceLen: blockSize, SliceOff: 0, Len: 1, Dst: bufB, DstOff: 3584,
+					}})
+				}
+			}()
+
+			// Wait until B has saved its old sector snapshot into staging, then fire A's aligned read.
+			<-rmwSaved
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				errCh <- store.ReadDeviceBatch(context.Background(), []DeviceReadReq{{
+					SliceID: 0, Len: ioUnit, Dst: bufA, DstOff: 0,
+				}})
+			}()
+
+			wg.Wait()
+			close(errCh)
+			for err := range errCh {
+				if err != nil {
+					t.Fatalf("concurrent aligned vs shifted RMW failed: %v", err)
+				}
+			}
+			for i := 0; i < ioUnit; i++ {
+				if vram[i] != 0 {
+					t.Fatalf("byte %d = 0x%02x, want 0x00 (shifted RMW clobbered aligned read!)", i, vram[i])
+				}
+			}
+			if vram[ioUnit] != 0x55 {
+				t.Fatalf("byte %d = 0x%02x, want 0x55 (RMW update lost)", ioUnit, vram[ioUnit])
+			}
+			for i := ioUnit + 1; i < 2*ioUnit; i++ {
+				if vram[i] != 0xA7 {
+					t.Fatalf("sentinel byte %d = 0x%02x, want 0xA7", i, vram[i])
+				}
+			}
+		})
+	}
 }
 
 // TestXDSCanceledColdReadReturnsErrorWithoutPanic reproduces P1 #2:

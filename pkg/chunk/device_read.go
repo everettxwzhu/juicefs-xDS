@@ -72,6 +72,7 @@ type alignedBlockTask struct {
 	key      xdsBlockKey
 	blockOff uint64 // ioUnit-aligned offset inside block
 	length   uint64 // ioUnit-aligned transfer length
+	dstPtr   uint64 // DeviceBuffer base virtual address for physical-range coordination
 	dstRef   uint64
 	dstOff   uint64 // ioUnit-aligned offset inside DeviceBuffer
 }
@@ -223,18 +224,30 @@ func (store *cachedStore) ReadDeviceBatch(ctx context.Context, reqs []DeviceRead
 	*alignedPtr = alignedTasks
 	if len(alignedTasks) > 0 {
 		if err := store.execAlignedTasks(ctx, xc, alignedTasks); err != nil {
-			return err
+			return guardDeviceReadErr(ctx, xc, err)
 		}
 	}
 	if len(unaligned) > 0 {
 		if err := store.execUnalignedSegs(ctx, xc, unaligned); err != nil {
-			return err
+			return guardDeviceReadErr(ctx, xc, err)
 		}
 	}
 	return nil
 }
 
+func guardDeviceReadErr(ctx context.Context, xc *xdsCache, err error) error {
+	if err == nil {
+		return nil
+	}
+	var srcErr *DeviceSourceReadError
+	if errors.As(err, &srcErr) && srcErr.Retryable && (ctx.Err() != nil || xc.client.HasUncompletedDMA()) {
+		return &DeviceSourceReadError{SliceID: srcErr.SliceID, Err: srcErr.Err, Retryable: false}
+	}
+	return err
+}
+
 func (store *cachedStore) appendAlignedTasks(req DeviceReadReq, ioUnit uint64, out *[]alignedBlockTask, unaligned *[]unalignedSeg) {
+	dstPtr := uint64(req.Dst.Ptr)
 	if req.SliceID == 0 {
 		rem := uint64(req.Len)
 		dstOff := req.DstOff
@@ -246,6 +259,7 @@ func (store *cachedStore) appendAlignedTasks(req DeviceReadReq, ioUnit uint64, o
 			*out = append(*out, alignedBlockTask{
 				sliceID: 0,
 				length:  take,
+				dstPtr:  dstPtr,
 				dstRef:  req.Dst.Ref,
 				dstOff:  dstOff,
 			})
@@ -284,6 +298,7 @@ func (store *cachedStore) appendAlignedTasks(req DeviceReadReq, ioUnit uint64, o
 				key:      xdsBlockKey{sliceID: req.SliceID, indx: uint32(indx)},
 				blockOff: uint64(boff),
 				length:   uint64(take),
+				dstPtr:   dstPtr,
 				dstRef:   req.Dst.Ref,
 				dstOff:   dstOff,
 			})
@@ -296,7 +311,7 @@ func (store *cachedStore) appendAlignedTasks(req DeviceReadReq, ioUnit uint64, o
 
 func (store *cachedStore) execAlignedTasks(ctx context.Context, xc *xdsCache, tasks []alignedBlockTask) error {
 	start := time.Now()
-	pinnedPtr, hitOpsPtr, misses, hitCnt, hitByte := xc.pinBatch(tasks)
+	pinnedPtr, hitOpsPtr, hitMask, misses, hitCnt, hitByte := xc.pinBatch(tasks)
 	var (
 		pinned []*xdsEntry
 		hitOps []xdsclient.IOOp
@@ -326,7 +341,10 @@ func (store *cachedStore) execAlignedTasks(ctx context.Context, xc *xdsCache, ta
 	// Fast path: 100% cache hit -> single batched submission with zero extra goroutines,
 	// zero string allocations, and only 2 mutex acquisitions total (pinBatch + unpinAll).
 	if len(misses) == 0 {
-		if err := xc.client.ExecOps(hitOps, store.conf.GetTimeout); err != nil {
+		hitMask.rlock()
+		err := xc.client.ExecOps(hitOps, store.conf.GetTimeout)
+		hitMask.runlock()
+		if err != nil {
 			return err
 		}
 		if hitCnt > 0 {
@@ -340,7 +358,9 @@ func (store *cachedStore) execAlignedTasks(ctx context.Context, xc *xdsCache, ta
 	if len(hitOps) > 0 {
 		hitPinned := pinned
 		pinned = nil
+		hitMask.rlock()
 		ioErr := xc.client.ExecOps(hitOps, store.conf.GetTimeout)
+		hitMask.runlock()
 		if !xc.client.HasUncompletedDMA() {
 			xc.unpinAll(hitPinned)
 		}
@@ -474,10 +494,14 @@ func (store *cachedStore) execMissGroups(ctx context.Context, xc *xdsCache, grou
 					continue
 				}
 				var ops []xdsclient.IOOp
+				var dstMask dstStripeMask
 				for _, t := range g.tasks {
+					dstMask.addRange(t.dstPtr+t.dstOff, t.length, xc.ioUnit)
 					ops = appendCoalescedReadOp(ops, xc.slotSize, e.blobHandle, e.blobOff+t.blockOff, t.length, t.dstRef, t.dstOff)
 				}
+				dstMask.rlock()
 				ioErr := xc.client.ExecOps(ops, store.conf.GetTimeout)
+				dstMask.runlock()
 				if !xc.client.HasUncompletedDMA() {
 					xc.unpin(e)
 				}
@@ -523,13 +547,17 @@ func (store *cachedStore) execMissGroups(ctx context.Context, xc *xdsCache, grou
 
 	// Phase 2: Pure NVMe->VRAM P2P read wave (single batched ExecOps across the entire wave).
 	readOps := make([]xdsclient.IOOp, 0, len(groups))
+	var dstMask dstStripeMask
 	for i, g := range groups {
 		e := entries[i]
 		for _, t := range g.tasks {
+			dstMask.addRange(t.dstPtr+t.dstOff, t.length, xc.ioUnit)
 			readOps = appendCoalescedReadOp(readOps, xc.slotSize, e.blobHandle, e.blobOff+t.blockOff, t.length, t.dstRef, t.dstOff)
 		}
 	}
+	dstMask.rlock()
 	ioErr := xc.client.ExecOps(readOps, store.conf.GetTimeout)
+	dstMask.runlock()
 	if !xc.client.HasUncompletedDMA() {
 		xc.unpinAll(entries)
 	}
@@ -642,11 +670,11 @@ func (store *cachedStore) populateXDSBlock(ctx context.Context, xc *xdsCache, ke
 	defer func() { <-store.currentDownload }()
 
 	return xc.populateAndPin(ctx, key, blockLen, func(fillCtx context.Context, cbuf *xdsCPUBuf) error {
-		return store.downloadBlockInto(fillCtx, objKey, cbuf, blockLen)
+		return store.downloadBlockInto(fillCtx, key.sliceID, objKey, cbuf, blockLen)
 	})
 }
 
-func (store *cachedStore) downloadBlockInto(ctx context.Context, key string, cbuf *xdsCPUBuf, blockLen int) error {
+func (store *cachedStore) downloadBlockInto(ctx context.Context, sliceID uint64, key string, cbuf *xdsCPUBuf, blockLen int) error {
 	dst := cbuf.buf.Data[:blockLen]
 	needed := store.compressor.CompressBound(blockLen)
 	compressed := needed > blockLen
@@ -707,7 +735,14 @@ func (store *cachedStore) downloadBlockInto(ctx context.Context, key string, cbu
 	store.objectReqsHistogram.WithLabelValues("GET", res.sc).Observe(used.Seconds())
 	if err != nil {
 		store.objectReqErrors.Add(1)
-		return fmt.Errorf("get %s: %w", key, err)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return &DeviceSourceReadError{
+			SliceID:   sliceID,
+			Err:       fmt.Errorf("get %s: %w", key, err),
+			Retryable: true,
+		}
 	}
 	if compressed {
 		sem := cbuf.cache.decompSem
@@ -720,7 +755,11 @@ func (store *cachedStore) downloadBlockInto(ctx context.Context, key string, cbu
 		}
 	}
 	if err != nil || res.n < blockLen {
-		return fmt.Errorf("read %s fully: %v (%d < %d) after %s", key, err, res.n, blockLen, used)
+		return &DeviceSourceReadError{
+			SliceID:   sliceID,
+			Err:       fmt.Errorf("read %s fully: %v (%d < %d) after %s", key, err, res.n, blockLen, used),
+			Retryable: ctx.Err() == nil,
+		}
 	}
 	return nil
 }

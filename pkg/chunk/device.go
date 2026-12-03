@@ -38,6 +38,26 @@ type DeviceReadReq struct {
 	DstOff   uint64
 }
 
+// DeviceSourceReadError reports a source block read/decode failure (e.g. a stale slice
+// removed by background compaction) observed before issuing target DMA for that block.
+// Callers may invalidate chunk metadata and retry only when Retryable is true.
+type DeviceSourceReadError struct {
+	SliceID   uint64
+	Err       error
+	Retryable bool
+}
+
+func (e *DeviceSourceReadError) Error() string {
+	if e.Err != nil {
+		return e.Err.Error()
+	}
+	return "device source read error"
+}
+
+func (e *DeviceSourceReadError) Unwrap() error {
+	return e.Err
+}
+
 // DeviceStore is implemented by ChunkStore instances that support direct device-memory DMA.
 type DeviceStore interface {
 	DeviceIOUnit() uint64

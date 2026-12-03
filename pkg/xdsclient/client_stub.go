@@ -46,11 +46,12 @@ const (
 )
 
 type Config struct {
-	ServiceName   string
-	Rank          uint32
-	WorldSize     uint32
-	RequireDirect bool
-	QueueDepth    int
+	ServiceName    string
+	Rank           uint32
+	WorldSize      uint32
+	RequireDirect  bool
+	QueueDepth     int
+	ConnectTimeout time.Duration
 }
 
 type Metadata struct {

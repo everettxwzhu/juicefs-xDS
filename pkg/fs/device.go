@@ -23,6 +23,7 @@ import (
 	"runtime/trace"
 	"sync"
 	"syscall"
+	"time"
 
 	"github.com/juicedata/juicefs/pkg/chunk"
 	"github.com/juicedata/juicefs/pkg/meta"
@@ -47,6 +48,53 @@ func toErrno(err error) syscall.Errno {
 		return eno
 	}
 	return syscall.EIO
+}
+
+func (fs *FileSystem) deviceReadMaxRetries() int {
+	if fs.conf != nil && fs.conf.Meta.Retries > 0 {
+		return fs.conf.Meta.Retries
+	}
+	return 3
+}
+
+func deviceReadRetryable(ctx context.Context, err error) (uint64, bool) {
+	if err == nil || (ctx != nil && ctx.Err() != nil) {
+		return 0, false
+	}
+	var srcErr *chunk.DeviceSourceReadError
+	if errors.As(err, &srcErr) && srcErr.Retryable {
+		return srcErr.SliceID, true
+	}
+	return 0, false
+}
+
+func waitDeviceRetry(ctx context.Context, trycnt int) error {
+	var d time.Duration
+	if trycnt < 30 {
+		d = time.Duration((trycnt-1)*300+1) * time.Millisecond
+	} else {
+		d = 10 * time.Second
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
+func chunkHasSlice(slices []meta.Slice, sliceID uint64) bool {
+	if sliceID == 0 {
+		return true
+	}
+	for i := range slices {
+		if slices[i].Id == sliceID {
+			return true
+		}
+	}
+	return false
 }
 
 func (fs *FileSystem) deviceStore() chunk.DeviceStore {
@@ -195,68 +243,141 @@ func (fs *FileSystem) PreadDeviceBatch(ctx meta.Context, reqs []DeviceFileReadRe
 	}
 
 	// Phase 2: Resolve chunk slices with per-batch deduplication after all flushes completed.
-	var (
-		hasLastChunk bool
-		lastCK       batchChunkKey
-		lastCS       cachedChunkSlices
-		chunkMap     map[batchChunkKey]cachedChunkSlices
-	)
-	resolveChunk := func(inode Ino, chunkIdx uint32) (cachedChunkSlices, syscall.Errno) {
-		ck := batchChunkKey{inode: inode, indx: chunkIdx}
-		if hasLastChunk && lastCK == ck {
-			return lastCS, 0
-		}
-		if chunkMap != nil {
-			if cs, ok := chunkMap[ck]; ok {
-				lastCK, lastCS = ck, cs
-				return cs, 0
-			}
-		}
-		var sls []meta.Slice
-		if eno := fs.m.Read(ctx, inode, chunkIdx, &sls); eno != 0 {
-			return cachedChunkSlices{}, eno
-		}
-		cs := makeCachedChunkSlices(sls)
-		if !hasLastChunk {
-			hasLastChunk, lastCK, lastCS = true, ck, cs
-			return cs, 0
-		}
-		if chunkMap == nil {
-			chunkMap = make(map[batchChunkKey]cachedChunkSlices, min(len(reqs), 64))
-			chunkMap[lastCK] = lastCS
-		}
-		chunkMap[ck] = cs
-		lastCK, lastCS = ck, cs
-		return cs, 0
-	}
-
+	// On retryable source-block read errors (e.g. stale slices after background compaction),
+	// invalidate affected chunk metadata entries and retry with bounded backoff, matching vfs reader.
 	sliceReqsPtr := borrowDeviceSliceReqs(len(reqs))
 	defer releaseDeviceSliceReqs(sliceReqsPtr)
-	sliceReqs := *sliceReqsPtr
 
-	for i := range reqs {
-		r := &reqs[i]
-		fsize := firstSize
-		if fileSizes != nil {
-			fsize = fileSizes[r.File]
+	maxRetries := fs.deviceReadMaxRetries()
+	for attempt := 0; ; attempt++ {
+		var (
+			hasLastChunk bool
+			lastCK       batchChunkKey
+			lastCS       cachedChunkSlices
+			chunkMap     map[batchChunkKey]cachedChunkSlices
+		)
+		resolveChunk := func(inode Ino, chunkIdx uint32) (cachedChunkSlices, syscall.Errno) {
+			ck := batchChunkKey{inode: inode, indx: chunkIdx}
+			if hasLastChunk && lastCK == ck {
+				return lastCS, 0
+			}
+			if chunkMap != nil {
+				if cs, ok := chunkMap[ck]; ok {
+					lastCK, lastCS = ck, cs
+					return cs, 0
+				}
+			}
+			var sls []meta.Slice
+			if eno := fs.m.Read(ctx, inode, chunkIdx, &sls); eno != 0 {
+				return cachedChunkSlices{}, eno
+			}
+			cs := makeCachedChunkSlices(sls)
+			if !hasLastChunk {
+				hasLastChunk, lastCK, lastCS = true, ck, cs
+				return cs, 0
+			}
+			if chunkMap == nil {
+				chunkMap = make(map[batchChunkKey]cachedChunkSlices, min(len(reqs), 64))
+				chunkMap[lastCK] = lastCS
+			}
+			chunkMap[ck] = cs
+			lastCK, lastCS = ck, cs
+			return cs, 0
 		}
-		n, eno := r.File.appendDeviceSliceReqs(ctx, r.Buf, r.DstOff, r.Len, r.FileOff, fsize, resolveChunk, &sliceReqs)
-		if eno != 0 {
-			*sliceReqsPtr = sliceReqs
-			return nil, eno
-		}
-		counts[i] = n
-		totalBytes += n
-	}
-	*sliceReqsPtr = sliceReqs
 
-	if len(sliceReqs) > 0 {
-		if readErr := ds.ReadDeviceBatch(ctx, sliceReqs); readErr != nil {
+		sliceReqs := (*sliceReqsPtr)[:0]
+		totalBytes = 0
+		for i := range reqs {
+			r := &reqs[i]
+			fsize := firstSize
+			if fileSizes != nil {
+				fsize = fileSizes[r.File]
+			}
+			n, eno := r.File.appendDeviceSliceReqs(ctx, r.Buf, r.DstOff, r.Len, r.FileOff, fsize, resolveChunk, &sliceReqs)
+			if eno != 0 {
+				*sliceReqsPtr = sliceReqs
+				return nil, eno
+			}
+			counts[i] = n
+			totalBytes += n
+		}
+		*sliceReqsPtr = sliceReqs
+
+		if len(sliceReqs) == 0 {
+			return counts, 0
+		}
+		readErr := ds.ReadDeviceBatch(ctx, sliceReqs)
+		if readErr == nil {
+			fs.readSizeHistogram.Observe(float64(totalBytes))
+			return counts, 0
+		}
+		failedSliceID, retryable := deviceReadRetryable(ctx, readErr)
+		if !retryable {
 			return nil, toErrno(readErr)
 		}
-		fs.readSizeHistogram.Observe(float64(totalBytes))
+		invalidated := false
+		if chunkMap != nil {
+			for ck, cs := range chunkMap {
+				if chunkHasSlice(cs.slices, failedSliceID) {
+					_ = fs.m.InvalidateChunkCache(meta.Background(), ck.inode, ck.indx)
+					invalidated = true
+				}
+			}
+			if !invalidated {
+				for ck := range chunkMap {
+					_ = fs.m.InvalidateChunkCache(meta.Background(), ck.inode, ck.indx)
+				}
+			}
+		} else if hasLastChunk {
+			_ = fs.m.InvalidateChunkCache(meta.Background(), lastCK.inode, lastCK.indx)
+		}
+		if attempt >= maxRetries {
+			return nil, toErrno(readErr)
+		}
+		if waitErr := waitDeviceRetry(ctx, attempt+1); waitErr != nil {
+			return nil, toErrno(waitErr)
+		}
 	}
-	return counts, 0
+}
+
+func (f *File) invalidateRangeChunks(fileOff int64, length uint64) {
+	if length == 0 {
+		return
+	}
+	first := uint32(uint64(fileOff) >> meta.ChunkBits)
+	last := uint32((uint64(fileOff) + length - 1) >> meta.ChunkBits)
+	for idx := first; idx <= last; idx++ {
+		_ = f.fs.m.InvalidateChunkCache(meta.Background(), f.inode, idx)
+	}
+}
+
+func (f *File) execDeviceRead(ctx meta.Context, ds chunk.DeviceStore, buf *chunk.DeviceBuffer, dstOff, length uint64, fileOff, fileSize int64) (int64, syscall.Errno) {
+	maxRetries := f.fs.deviceReadMaxRetries()
+	var sliceReqs []chunk.DeviceReadReq
+	for attempt := 0; ; attempt++ {
+		sliceReqs = sliceReqs[:0]
+		n, eno := f.appendDeviceSliceReqs(ctx, buf, dstOff, length, fileOff, fileSize, nil, &sliceReqs)
+		if eno != 0 {
+			return 0, eno
+		}
+		if len(sliceReqs) == 0 {
+			return n, 0
+		}
+		readErr := ds.ReadDeviceBatch(ctx, sliceReqs)
+		if readErr == nil {
+			return n, 0
+		}
+		if _, retryable := deviceReadRetryable(ctx, readErr); !retryable {
+			return 0, toErrno(readErr)
+		}
+		f.invalidateRangeChunks(fileOff, uint64(n))
+		if attempt >= maxRetries {
+			return 0, toErrno(readErr)
+		}
+		if waitErr := waitDeviceRetry(ctx, attempt+1); waitErr != nil {
+			return 0, toErrno(waitErr)
+		}
+	}
 }
 
 // PreadDevice reads up to length bytes from fileOff directly into registered device memory.
@@ -285,15 +406,11 @@ func (f *File) PreadDevice(ctx meta.Context, buf *chunk.DeviceBuffer, dstOff, le
 		return 0, io.EOF
 	}
 
-	var sliceReqs []chunk.DeviceReadReq
-	n, eno = f.appendDeviceSliceReqs(ctx, buf, dstOff, length, fileOff, fileSize, nil, &sliceReqs)
+	n, eno = f.execDeviceRead(ctx, ds, buf, dstOff, length, fileOff, fileSize)
 	if eno != 0 {
 		return 0, eno
 	}
-	if len(sliceReqs) > 0 {
-		if readErr := ds.ReadDeviceBatch(ctx, sliceReqs); readErr != nil {
-			return 0, toErrno(readErr)
-		}
+	if n > 0 {
 		f.fs.readSizeHistogram.Observe(float64(n))
 	}
 	return n, nil
@@ -329,15 +446,11 @@ func (f *File) ReadDevice(ctx meta.Context, buf *chunk.DeviceBuffer, dstOff, len
 		return 0, io.EOF
 	}
 
-	var sliceReqs []chunk.DeviceReadReq
-	n, eno = f.appendDeviceSliceReqs(ctx, buf, dstOff, length, f.offset, fileSize, nil, &sliceReqs)
+	n, eno = f.execDeviceRead(ctx, ds, buf, dstOff, length, f.offset, fileSize)
 	if eno != 0 {
 		return 0, eno
 	}
-	if len(sliceReqs) > 0 {
-		if readErr := ds.ReadDeviceBatch(ctx, sliceReqs); readErr != nil {
-			return 0, toErrno(readErr)
-		}
+	if n > 0 {
 		f.offset += n
 		f.fs.readSizeHistogram.Observe(float64(n))
 	}

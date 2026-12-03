@@ -70,11 +70,12 @@ const (
 
 // Config configures a connection to an unmodified standalone xds_service instance.
 type Config struct {
-	ServiceName   string
-	Rank          uint32
-	WorldSize     uint32
-	RequireDirect bool
-	QueueDepth    int
+	ServiceName    string
+	Rank           uint32
+	WorldSize      uint32
+	RequireDirect  bool
+	QueueDepth     int
+	ConnectTimeout time.Duration
 }
 
 // Metadata holds negotiated service parameters from xDS HELLO handshake.
@@ -303,13 +304,18 @@ func Connect(cfg Config) (*Client, error) {
 		required_capabilities: C.uint64_t(reqCaps),
 	}
 
-	var raw *C.xds_client_t
-	if rc := C.xds_client_connect_ex(&opts, &raw); rc != 0 {
-		return nil, xdsErr("connect", int(rc))
+	connectTO := cfg.ConnectTimeout
+	if connectTO <= 0 {
+		connectTO = defaultTimeout
 	}
-	if rc := C.xds_client_set_control_timeout(raw, C.uint32_t(defaultTimeout/time.Millisecond)); rc != 0 {
-		C.xds_client_close(raw)
-		return nil, xdsErr("set_control_timeout", int(rc))
+	connectMs := connectTO / time.Millisecond
+	if connectMs < 1 {
+		connectMs = 1
+	}
+
+	var raw *C.xds_client_t
+	if rc := C.xds_client_connect_timeout(&opts, C.uint32_t(connectMs), &raw); rc != 0 {
+		return nil, xdsErr("connect", int(rc))
 	}
 
 	var cmeta C.struct_xds_client_metadata
@@ -816,11 +822,12 @@ func (c *Client) runLoop() {
 		failAllPending(faultErr)
 	}
 
-	for {
+	var stopDeadline time.Time
+	ingestIncoming := func() {
 		// Drain newly arrived requests and shutdown/fault state atomically.
 		c.inMu.Lock()
 		stopping = c.stopping
-		stopDeadline := c.stopDeadline
+		stopDeadline = c.stopDeadline
 		extFault := c.faultErr
 		reqs := c.inReqs
 		c.inReqs = nil
@@ -869,11 +876,47 @@ func (c *Client) runLoop() {
 		if stopping {
 			failAllPending(ErrClosed)
 		}
+	}
+
+	expireQueuedBatches := func(now time.Time) time.Time {
+		var earliest time.Time
+		dst := 0
+		for _, b := range activeBatches {
+			if b.pending == 0 {
+				continue
+			}
+			if b.inflight == 0 && b.unsent > 0 && !now.Before(b.req.deadline) {
+				b.expiredUnsent = true
+				if b.firstErr == nil {
+					b.firstErr = ErrTimeout
+				}
+				b.pending -= b.unsent
+				b.unsent = 0
+				if b.pending == 0 {
+					finishBatch(b)
+					continue
+				}
+			}
+			if b.unsent > 0 && (earliest.IsZero() || b.req.deadline.Before(earliest)) {
+				earliest = b.req.deadline
+			}
+			activeBatches[dst] = b
+			dst++
+		}
+		activeBatches = activeBatches[:dst]
+		for pending.len() > 0 && pending.peekFront().batch.expiredUnsent {
+			pending.popFront()
+		}
+		return earliest
+	}
+
+	for {
+		ingestIncoming()
 
 		// Execute queued control ops while pausing data-plane pumpFn (preventing concurrent
 		// access to c.raw / client->readv_groups). Running ctrl.fn asynchronously under a
 		// bounded wait guarantees a silent control socket cannot freeze in-flight ExecOps
-		// deadline enforcement or Client.Close().
+		// deadline enforcement, purely queued request deadlines, or Client.Close().
 		if faultErr == nil && !stopping && len(pendingCtrls) > 0 {
 			ctrl := pendingCtrls[0]
 			canRun := len(inflight) == 0
@@ -905,12 +948,29 @@ func (c *Client) runLoop() {
 				}
 				var stopDL time.Time
 				for {
-					waitDL := ctrlDeadline
-					if !stopDL.IsZero() && stopDL.Before(waitDL) {
-						waitDL = stopDL
+					prevStopping := stopping
+					ingestIncoming()
+					if stopping && !prevStopping {
+						if !stopDeadline.IsZero() {
+							stopDL = stopDeadline
+						} else {
+							stopDL = time.Now().Add(c.effectiveCloseTimeout())
+						}
+						c.AbortControl()
 					}
-					rem := time.Until(waitDL)
-					if rem <= 0 {
+					if faultErr != nil {
+						c.AbortControl()
+						c.rawLeaked.Store(true)
+						ctrl.done <- faultErr
+						break
+					}
+
+					now := time.Now()
+					hardDL := ctrlDeadline
+					if !stopDL.IsZero() && stopDL.Before(hardDL) {
+						hardDL = stopDL
+					}
+					if !now.Before(hardDL) {
 						// Stalled control RPC exceeded deadline: abort native control wait,
 						// quarantine c.raw so Close() never frees it while C is blocked,
 						// fault session, and unblock ctrl + all in-flight/queued ExecOps callers.
@@ -919,6 +979,15 @@ func (c *Client) runLoop() {
 						enterFault(ErrTimeout)
 						ctrl.done <- ErrTimeout
 						break
+					}
+
+					waitDL := hardDL
+					if queuedDL := expireQueuedBatches(now); !queuedDL.IsZero() && queuedDL.Before(waitDL) {
+						waitDL = queuedDL
+					}
+					rem := waitDL.Sub(now)
+					if rem <= 0 {
+						continue
 					}
 					timer := time.NewTimer(rem)
 					done := false
@@ -929,23 +998,6 @@ func (c *Client) runLoop() {
 						done = true
 					case <-c.notifyCh:
 						timer.Stop()
-						abortNow := false
-						c.inMu.Lock()
-						if c.stopping {
-							stopping = true
-							if stopDL.IsZero() {
-								abortNow = true
-								if !c.stopDeadline.IsZero() {
-									stopDL = c.stopDeadline
-								} else {
-									stopDL = time.Now().Add(c.effectiveCloseTimeout())
-								}
-							}
-						}
-						c.inMu.Unlock()
-						if abortNow {
-							c.AbortControl()
-						}
 					case <-timer.C:
 					}
 					if done {
@@ -985,35 +1037,10 @@ func (c *Client) runLoop() {
 				enterFault(ErrTimeout)
 			} else {
 				minDeadline = inflightMin
-				dst := 0
-				for _, b := range activeBatches {
-					if b.pending == 0 {
-						continue
-					}
-					if b.inflight == 0 && b.unsent > 0 && !now.Before(b.req.deadline) {
-						b.expiredUnsent = true
-						if b.firstErr == nil {
-							b.firstErr = ErrTimeout
-						}
-						b.pending -= b.unsent
-						b.unsent = 0
-						if b.pending == 0 {
-							finishBatch(b)
-							continue
-						}
-					}
-					if b.unsent > 0 && (minDeadline.IsZero() || b.req.deadline.Before(minDeadline)) {
-						minDeadline = b.req.deadline
-					}
-					activeBatches[dst] = b
-					dst++
+				if queuedDL := expireQueuedBatches(now); !queuedDL.IsZero() && (minDeadline.IsZero() || queuedDL.Before(minDeadline)) {
+					minDeadline = queuedDL
 				}
-				activeBatches = activeBatches[:dst]
 			}
-		}
-
-		for pending.len() > 0 && pending.peekFront().batch.expiredUnsent {
-			pending.popFront()
 		}
 
 		// Idle / exit check under c.inMu so no concurrent arrival can be missed or orphaned.

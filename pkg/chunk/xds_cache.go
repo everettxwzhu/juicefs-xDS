@@ -767,7 +767,7 @@ func coalesceSortedReadOps(ops []xdsclient.IOOp, slotSize uint64) []xdsclient.IO
 // Sparse zero-fills stripe across the entire zeroSlot to avoid single-LBA SSD contention
 // and coalesce into OpReadV. Unsorted multi-hit batches are stably sorted & coalesced
 // outside c.mu.
-func (c *xdsCache) pinBatch(tasks []alignedBlockTask) (pinnedPtr *[]*xdsEntry, hitOpsPtr *[]xdsclient.IOOp, misses []alignedBlockTask, hitCnt int, hitBytes int64) {
+func (c *xdsCache) pinBatch(tasks []alignedBlockTask) (pinnedPtr *[]*xdsEntry, hitOpsPtr *[]xdsclient.IOOp, hitMask dstStripeMask, misses []alignedBlockTask, hitCnt int, hitBytes int64) {
 	pinnedPtr = borrowXDSPinned(len(tasks))
 	hitOpsPtr = borrowXDSIOOps(len(tasks))
 	pinned := *pinnedPtr
@@ -788,7 +788,7 @@ func (c *xdsCache) pinBatch(tasks []alignedBlockTask) (pinnedPtr *[]*xdsEntry, h
 		releaseXDSPinned(pinnedPtr)
 		releaseXDSIOOps(hitOpsPtr)
 		misses = append(misses, tasks...)
-		return nil, nil, misses, 0, 0
+		return nil, nil, hitMask, misses, 0, 0
 	}
 	for i := range tasks {
 		t := &tasks[i]
@@ -796,6 +796,7 @@ func (c *xdsCache) pinBatch(tasks []alignedBlockTask) (pinnedPtr *[]*xdsEntry, h
 			if zeroCursor+t.length > c.slotSize {
 				zeroCursor = 0
 			}
+			hitMask.addRange(t.dstPtr+t.dstOff, t.length, c.ioUnit)
 			hitOps = appendCoalescedReadOp(hitOps, c.slotSize, c.zeroBlob, c.zeroOff+zeroCursor, t.length, t.dstRef, t.dstOff)
 			zeroCursor += t.length
 			zeroCnt++
@@ -806,6 +807,7 @@ func (c *xdsCache) pinBatch(tasks []alignedBlockTask) (pinnedPtr *[]*xdsEntry, h
 			e.pins++
 			c.lruTouchLocked(e)
 			pinned = append(pinned, e)
+			hitMask.addRange(t.dstPtr+t.dstOff, t.length, c.ioUnit)
 			hitOps = appendCoalescedReadOp(hitOps, c.slotSize, e.blobHandle, e.blobOff+t.blockOff, t.length, t.dstRef, t.dstOff)
 			hitCnt++
 			hitBytes += int64(t.length)
@@ -848,7 +850,7 @@ func (c *xdsCache) pinBatch(tasks []alignedBlockTask) (pinnedPtr *[]*xdsEntry, h
 	}
 	*pinnedPtr = pinned
 	*hitOpsPtr = hitOps
-	return pinnedPtr, hitOpsPtr, misses, hitCnt, hitBytes
+	return pinnedPtr, hitOpsPtr, hitMask, misses, hitCnt, hitBytes
 }
 
 func (c *xdsCache) unpin(e *xdsEntry) {

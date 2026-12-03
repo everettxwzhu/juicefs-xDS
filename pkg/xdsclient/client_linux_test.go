@@ -20,6 +20,8 @@ package xdsclient
 
 import (
 	"errors"
+	"fmt"
+	"os"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -757,4 +759,120 @@ func TestDispatcherHungControlDoesNotHangCloseOrIO(t *testing.T) {
 			t.Fatal("in-flight ExecOps remained hung after Close timed out")
 		}
 	})
+
+	// P2 #3 regression: while a control RPC is blocked, newly submitted purely-queued ExecOps
+	// must still honor their own deadline promptly without faulting the healthy session.
+	t.Run("queued_execops_times_out_while_control_blocks", func(t *testing.T) {
+		var (
+			mu     sync.Mutex
+			nextID uint64
+		)
+		pump := func(submitOps []testPumpOp, results []testPumpResult, waitUs uint32) int {
+			mu.Lock()
+			n := 0
+			for i := range submitOps {
+				nextID++
+				submitOps[i].SubmitRC = 0
+				submitOps[i].RequestID = nextID
+				results[n] = testPumpResult{RequestID: nextID, Status: 0, CompletedBytes: submitOps[i].Size}
+				n++
+			}
+			mu.Unlock()
+			if n == 0 && waitUs > 0 {
+				time.Sleep(time.Duration(waitUs) * time.Microsecond)
+			}
+			return n
+		}
+		c := newTestDispatcherClient(4, pump)
+		defer c.Close()
+		c.ctrlTimeout = 500 * time.Millisecond
+
+		ctrlStarted := make(chan struct{})
+		releaseCtrl := make(chan struct{})
+		ctrlDone := make(chan error, 1)
+		go func() {
+			ctrlDone <- c.execControlForBufTest(0, func() error {
+				close(ctrlStarted)
+				<-releaseCtrl
+				return nil
+			})
+		}()
+		<-ctrlStarted
+
+		start := time.Now()
+		err := c.ExecOps([]IOOp{{Kind: OpRead, BlobHandle: 1, BufferRef: 1, Size: 4096}}, 15*time.Millisecond)
+		elapsed := time.Since(start)
+		if !errors.Is(err, ErrTimeout) {
+			t.Fatalf("expected ErrTimeout for queued ExecOps during blocked control, got %v", err)
+		}
+		if elapsed > 80*time.Millisecond {
+			t.Fatalf("queued ExecOps waited for blocked control instead of honoring 15ms deadline: elapsed=%v", elapsed)
+		}
+		if c.Faulted() != nil || c.HasUncompletedDMA() {
+			t.Fatalf("purely queued timeout must NOT fault session or mark leaked DMA (fault=%v leaked=%v)", c.Faulted(), c.HasUncompletedDMA())
+		}
+
+		// Release control RPC and verify session remains completely healthy for subsequent I/O.
+		close(releaseCtrl)
+		if err := <-ctrlDone; err != nil {
+			t.Fatalf("control RPC failed unexpectedly: %v", err)
+		}
+		if err := c.ExecOps([]IOOp{{Kind: OpRead, BlobHandle: 1, BufferRef: 1, Size: 4096}}, 200*time.Millisecond); err != nil {
+			t.Fatalf("post-control ExecOps failed on healthy session: %v", err)
+		}
+	})
+}
+
+// TestConnectTimeoutOnSilentHello verifies P2 #2:
+// Connect must enforce ConnectTimeout across socket connect() and initial HELLO handshake
+// when a peer accepts the control connection but stays silent, without leaking native hangs.
+func TestConnectTimeoutOnSilentHello(t *testing.T) {
+	svcName := fmt.Sprintf("jfs_silent_%d", os.Getpid())
+	sockPath := fmt.Sprintf("/tmp/xds_%s.sock", svcName)
+	_ = os.Remove(sockPath)
+	defer os.Remove(sockPath)
+
+	lfd, err := syscall.Socket(syscall.AF_UNIX, syscall.SOCK_SEQPACKET|syscall.SOCK_CLOEXEC, 0)
+	if err != nil {
+		t.Fatalf("socket: %v", err)
+	}
+	defer syscall.Close(lfd)
+	if err := syscall.Bind(lfd, &syscall.SockaddrUnix{Name: sockPath}); err != nil {
+		t.Fatalf("bind %s: %v", sockPath, err)
+	}
+	if err := syscall.Listen(lfd, 4); err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+
+	peerDone := make(chan struct{})
+	stopPeer := make(chan struct{})
+	go func() {
+		defer close(peerDone)
+		cfd, _, aerr := syscall.Accept(lfd)
+		if aerr != nil {
+			return
+		}
+		defer syscall.Close(cfd)
+		// Drain HELLO message and remain silent until test finishes.
+		buf := make([]byte, 4096)
+		_, _ = syscall.Read(cfd, buf)
+		<-stopPeer
+	}()
+
+	start := time.Now()
+	_, err = Connect(Config{
+		ServiceName:    svcName,
+		WorldSize:      1,
+		ConnectTimeout: 60 * time.Millisecond,
+	})
+	elapsed := time.Since(start)
+	close(stopPeer)
+	<-peerDone
+
+	if !errors.Is(err, syscall.ETIMEDOUT) {
+		t.Fatalf("Connect on silent HELLO: got err=%v, want ETIMEDOUT", err)
+	}
+	if elapsed < 40*time.Millisecond || elapsed > 500*time.Millisecond {
+		t.Fatalf("Connect timeout duration out of bounds: elapsed=%v (want ~60ms)", elapsed)
+	}
 }

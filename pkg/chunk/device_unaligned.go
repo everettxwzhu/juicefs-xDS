@@ -20,6 +20,7 @@ import (
 	"cmp"
 	"context"
 	"io"
+	"math/bits"
 	"slices"
 	"sync"
 	"syscall"
@@ -50,46 +51,71 @@ type rmwPatch struct {
 	sliceOff int
 }
 
-const rmwLockStripes = 256
+const rmwLockStripes = 256 // 4 * 64 bits
 
-var rmwSectorLocks [rmwLockStripes]sync.Mutex
+// dstSectorLocks coordinates target physical VRAM sectors across all device-write paths:
+// aligned/unaligned-aligned-dst DMA take shared RLock, while RMW takes exclusive Lock
+// (global DAG Rank 2.5: after cache pin, before stagingCh / CPUBuf).
+// Strictly ascending stripe acquisition guarantees zero deadlocks and zero contention
+// between concurrent aligned hot reads.
+var dstSectorLocks [rmwLockStripes]sync.RWMutex
 
-// acquireRMWSectorLocks acquires the unique physical-sector stripes covering [physBase, physBase+ioUnit)
-// in strictly ascending order (global DAG Rank 2.5: after cache pin, before stagingCh / CPUBuf).
-// Serializes concurrent RMW transactions on overlapping VRAM sectors across goroutines, stores,
-// and aliased DeviceBuffer registrations without risking deadlock.
-func acquireRMWSectorLocks(physBases []uint64, ioUnit uint64) func() {
-	if len(physBases) == 0 {
-		return func() {}
+type dstStripeMask [4]uint64
+
+func (m *dstStripeMask) addRange(physStart, length, ioUnit uint64) {
+	if length == 0 || ioUnit == 0 {
+		return
 	}
-	var stack [16]int
-	stripes := stack[:0]
-	add := func(s int) {
-		for _, x := range stripes {
-			if x == s {
-				return
+	firstSec := physStart / ioUnit
+	lastSec := (physStart + length - 1) / ioUnit
+	if lastSec-firstSec+1 >= rmwLockStripes {
+		*m = dstStripeMask{^uint64(0), ^uint64(0), ^uint64(0), ^uint64(0)}
+		return
+	}
+	for sec := firstSec; sec <= lastSec; sec++ {
+		idx := sec % rmwLockStripes
+		m[idx>>6] |= 1 << (idx & 63)
+	}
+}
+
+func (m dstStripeMask) lockAll(exclusive bool) {
+	if m == (dstStripeMask{}) {
+		return
+	}
+	for w := 0; w < 4; w++ {
+		for b := m[w]; b != 0; b &= b - 1 {
+			s := w*64 + bits.TrailingZeros64(b)
+			if exclusive {
+				dstSectorLocks[s].Lock()
+			} else {
+				dstSectorLocks[s].RLock()
 			}
-		}
-		stripes = append(stripes, s)
-	}
-	for _, base := range physBases {
-		s0 := int((base / ioUnit) % rmwLockStripes)
-		s1 := int(((base + ioUnit - 1) / ioUnit) % rmwLockStripes)
-		add(s0)
-		if s1 != s0 {
-			add(s1)
-		}
-	}
-	slices.Sort(stripes)
-	for _, s := range stripes {
-		rmwSectorLocks[s].Lock()
-	}
-	return func() {
-		for i := len(stripes) - 1; i >= 0; i-- {
-			rmwSectorLocks[stripes[i]].Unlock()
 		}
 	}
 }
+
+func (m dstStripeMask) unlockAll(exclusive bool) {
+	if m == (dstStripeMask{}) {
+		return
+	}
+	for w := 3; w >= 0; w-- {
+		for b := m[w]; b != 0; {
+			pos := 63 - bits.LeadingZeros64(b)
+			b &^= 1 << pos
+			s := w*64 + pos
+			if exclusive {
+				dstSectorLocks[s].Unlock()
+			} else {
+				dstSectorLocks[s].RUnlock()
+			}
+		}
+	}
+}
+
+func (m dstStripeMask) rlock()   { m.lockAll(false) }
+func (m dstStripeMask) runlock() { m.unlockAll(false) }
+func (m dstStripeMask) lock()    { m.lockAll(true) }
+func (m dstStripeMask) unlock()  { m.unlockAll(true) }
 
 func (store *cachedStore) execUnalignedSegs(ctx context.Context, xc *xdsCache, segs []unalignedSeg) error {
 	var (
@@ -232,14 +258,22 @@ func (store *cachedStore) execUnalignedWave(ctx context.Context, xc *xdsCache, w
 	if err != nil {
 		return err
 	}
+	var dstMask dstStripeMask
+	for i := range wave {
+		dstMask.addRange(uint64(wave[i].dst.Ptr)+wave[i].dstOff, uint64(wave[i].length), xc.ioUnit)
+	}
+	dstMask.rlock()
+	dstLocked := true
 	st, err := xc.acquireStagingSlot(ctx)
 	if err != nil {
+		dstMask.runlock()
 		xc.unpinAll(pinned)
 		return err
 	}
 	cbuf, err := xc.acquireCPUBuf(ctx)
 	if err != nil {
 		xc.releaseStagingSlot(st)
+		dstMask.runlock()
 		xc.unpinAll(pinned)
 		return err
 	}
@@ -259,6 +293,10 @@ func (store *cachedStore) execUnalignedWave(ctx context.Context, xc *xdsCache, w
 		if !quarantineSlot && st.blob != 0 {
 			xc.releaseStagingSlot(st)
 			st = xdsStagingSlot{}
+		}
+		if dstLocked {
+			dstMask.runlock()
+			dstLocked = false
 		}
 	}
 
@@ -648,14 +686,15 @@ func (store *cachedStore) execRMWBatch(ctx context.Context, xc *xdsCache, rmwSeg
 			xc.releaseWaveBudget(waveGrant)
 			return err
 		}
-		physBases := make([]uint64, len(wave))
+		var rmwMask dstStripeMask
 		for i := range wave {
-			physBases[i] = wave[i].physBase
+			rmwMask.addRange(wave[i].physBase, ioUnit, ioUnit)
 		}
-		unlockRMW := acquireRMWSectorLocks(physBases, ioUnit)
+		rmwMask.lock()
+		rmwLocked := true
 		st, err := xc.acquireStagingSlot(ctx)
 		if err != nil {
-			unlockRMW()
+			rmwMask.unlock()
 			xc.unpinAll(pinned)
 			xc.releaseWaveBudget(waveGrant)
 			return err
@@ -663,7 +702,7 @@ func (store *cachedStore) execRMWBatch(ctx context.Context, xc *xdsCache, rmwSeg
 		cbuf, err := xc.acquireCPUBuf(ctx)
 		if err != nil {
 			xc.releaseStagingSlot(st)
-			unlockRMW()
+			rmwMask.unlock()
 			xc.unpinAll(pinned)
 			xc.releaseWaveBudget(waveGrant)
 			return err
@@ -685,9 +724,9 @@ func (store *cachedStore) execRMWBatch(ctx context.Context, xc *xdsCache, rmwSeg
 				xc.releaseStagingSlot(st)
 				st = xdsStagingSlot{}
 			}
-			if unlockRMW != nil {
-				unlockRMW()
-				unlockRMW = nil
+			if rmwLocked {
+				rmwMask.unlock()
+				rmwLocked = false
 			}
 			if waveGrant > 0 {
 				xc.releaseWaveBudget(waveGrant)
@@ -893,6 +932,10 @@ func (c *xdsCache) writeDeviceAlignedViaStaging(ctx context.Context, dst *Device
 	if dstOff%c.ioUnit != 0 || uint64(len(data))%c.ioUnit != 0 {
 		return syscall.EINVAL
 	}
+	var dstMask dstStripeMask
+	dstMask.addRange(uint64(dst.Ptr)+dstOff, uint64(len(data)), c.ioUnit)
+	dstMask.rlock()
+	defer dstMask.runlock()
 	st, err := c.acquireStagingSlot(ctx)
 	if err != nil {
 		return err
@@ -955,8 +998,10 @@ func (c *xdsCache) writeDeviceSubSectorRMW(ctx context.Context, dst *DeviceBuffe
 	if inSector+uint64(len(data)) > c.ioUnit || sectorBase+c.ioUnit > dst.Size {
 		return syscall.EINVAL
 	}
-	unlockRMW := acquireRMWSectorLocks([]uint64{uint64(dst.Ptr) + sectorBase}, c.ioUnit)
-	defer unlockRMW()
+	var rmwMask dstStripeMask
+	rmwMask.addRange(uint64(dst.Ptr)+sectorBase, c.ioUnit, c.ioUnit)
+	rmwMask.lock()
+	defer rmwMask.unlock()
 	st, err := c.acquireStagingSlot(ctx)
 	if err != nil {
 		return err
