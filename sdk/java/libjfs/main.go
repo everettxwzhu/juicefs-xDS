@@ -2063,7 +2063,7 @@ func (w *wrapper) getDevBuf(handle uint64) *chunk.DeviceBuffer {
 }
 
 //export jfs_device_io_unit
-func jfs_device_io_unit(pid int64, h int64) int64 {
+func jfs_device_io_unit(_ int64, h int64) int64 {
 	w := F(h)
 	if w == nil {
 		return int64(EINVAL)
@@ -2076,7 +2076,7 @@ func jfs_device_io_unit(pid int64, h int64) int64 {
 }
 
 //export jfs_register_device_buffer
-func jfs_register_device_buffer(pid int64, h int64, devPtr uint64, size uint64) int64 {
+func jfs_register_device_buffer(_ int64, h int64, devPtr uint64, size uint64) int64 {
 	w := F(h)
 	if w == nil {
 		return int64(EINVAL)
@@ -2095,7 +2095,7 @@ func jfs_register_device_buffer(pid int64, h int64, devPtr uint64, size uint64) 
 }
 
 //export jfs_unregister_device_buffer
-func jfs_unregister_device_buffer(pid int64, h int64, bufHandle uint64) int32 {
+func jfs_unregister_device_buffer(_ int64, h int64, bufHandle uint64) int32 {
 	w := F(h)
 	if w == nil {
 		return EINVAL

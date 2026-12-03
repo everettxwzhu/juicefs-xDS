@@ -121,7 +121,7 @@ func TestDispatcherTimeoutAndSessionFault(t *testing.T) {
 // Concurrent ExecOps, execControl, and duplicate Close calls across 128 iterations
 // must never hang or abandon any accepted request.
 func TestDispatcherCloseNeverOrphansRequests(t *testing.T) {
-	for iter := 0; iter < 128; iter++ {
+	for iter := range 128 {
 		var (
 			mu     sync.Mutex
 			nextID uint64
@@ -139,10 +139,7 @@ func TestDispatcherCloseNeverOrphansRequests(t *testing.T) {
 					CompletedBytes: submitOps[i].Size,
 				})
 			}
-			n := len(ready)
-			if n > len(results) {
-				n = len(results)
-			}
+			n := min(len(ready), len(results))
 			copy(results[:n], ready[:n])
 			ready = ready[n:]
 			mu.Unlock()
@@ -156,10 +153,8 @@ func TestDispatcherCloseNeverOrphansRequests(t *testing.T) {
 		var wg sync.WaitGroup
 		const callers = 6
 		startCh := make(chan struct{})
-		for i := 0; i < callers; i++ {
-			wg.Add(1)
-			go func(idx int) {
-				defer wg.Done()
+		for idx := range callers {
+			wg.Go(func() {
 				<-startCh
 				if idx%3 == 0 {
 					err := c.execControlForTest(func() error { return nil })
@@ -172,15 +167,13 @@ func TestDispatcherCloseNeverOrphansRequests(t *testing.T) {
 				if err != nil && !errors.Is(err, ErrClosed) {
 					t.Errorf("iter %d exec unexpected err: %v", iter, err)
 				}
-			}(i)
+			})
 		}
-		for j := 0; j < 2; j++ {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
+		for range 2 {
+			wg.Go(func() {
 				<-startCh
 				_ = c.Close()
-			}()
+			})
 		}
 		close(startCh)
 
@@ -272,10 +265,7 @@ func TestDispatcherRingQueueAndRetryOrder(t *testing.T) {
 				CompletedBytes: submitOps[i].Size,
 			})
 		}
-		n := len(ready)
-		if n > len(results) {
-			n = len(results)
-		}
+		n := min(len(ready), len(results))
 		copy(results[:n], ready[:n])
 		ready = ready[n:]
 		return n
@@ -286,7 +276,7 @@ func TestDispatcherRingQueueAndRetryOrder(t *testing.T) {
 
 	const total = 512
 	ops := make([]IOOp, total)
-	for i := 0; i < total; i++ {
+	for i := range total {
 		ops[i] = IOOp{Kind: OpRead, BlobHandle: 1, BlobOffset: uint64(i) * 4096, BufferRef: 1, Size: 4096}
 	}
 	if err := c.ExecOps(ops, 5*time.Second); err != nil {
@@ -335,7 +325,6 @@ func TestDispatcherFaultPublishesLeakedDMABeforeNotify(t *testing.T) {
 		violations atomic.Int64
 	)
 	check := func(timeout time.Duration) {
-		defer wg.Done()
 		err := c.ExecOps([]IOOp{{Kind: OpRead, BlobHandle: 1, BufferRef: 1, Size: 4096}}, timeout)
 		if !errors.Is(err, ErrTimeout) {
 			t.Errorf("expected ErrTimeout, got %v", err)
@@ -354,13 +343,11 @@ func TestDispatcherFaultPublishesLeakedDMABeforeNotify(t *testing.T) {
 	}
 
 	// First land 1023 ops into inflight deterministically, then trigger fault via op #1024's 5 ms deadline.
-	for i := 0; i < total-1; i++ {
-		wg.Add(1)
-		go check(5 * time.Second)
+	for range total - 1 {
+		wg.Go(func() { check(5 * time.Second) })
 	}
 	<-allQueued
-	wg.Add(1)
-	go check(5 * time.Millisecond)
+	wg.Go(func() { check(5 * time.Millisecond) })
 
 	wg.Wait()
 	if got := submitted.Load(); got != total {

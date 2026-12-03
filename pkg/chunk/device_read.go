@@ -167,10 +167,7 @@ func (store *cachedStore) ReadDeviceBatch(ctx context.Context, reqs []DeviceRead
 		rem := uint64(req.Len)
 
 		if mis := curDstOff % ioUnit; mis != 0 {
-			head := ioUnit - mis
-			if head > rem {
-				head = rem
-			}
+			head := min(ioUnit-mis, rem)
 			unaligned = append(unaligned, unalignedSeg{
 				req: DeviceReadReq{
 					SliceID:  req.SliceID,
@@ -252,10 +249,7 @@ func (store *cachedStore) appendAlignedTasks(req DeviceReadReq, ioUnit uint64, o
 		rem := uint64(req.Len)
 		dstOff := req.DstOff
 		for rem > 0 {
-			take := rem
-			if take > uint64(store.conf.BlockSize) {
-				take = uint64(store.conf.BlockSize)
-			}
+			take := min(rem, uint64(store.conf.BlockSize))
 			*out = append(*out, alignedBlockTask{
 				sliceID: 0,
 				length:  take,
@@ -391,10 +385,7 @@ func (store *cachedStore) execAlignedTasks(ctx context.Context, xc *xdsCache, ta
 	store.cacheMiss.Add(float64(len(misses)))
 	store.cacheMissBytes.Add(float64(missByte))
 
-	maxW := min(store.conf.MaxDownload, xc.cpuPoolCap)
-	if maxW < 1 {
-		maxW = 1
-	}
+	maxW := max(min(store.conf.MaxDownload, xc.cpuPoolCap), 1)
 
 	// Process misses in two-phase waves (Phase 1: parallel NVMe writes -> Phase 2: single batched
 	// NVMe->VRAM P2P read) to avoid NVMe read/write channel contention. Wave width is bounded by
@@ -473,10 +464,8 @@ func (store *cachedStore) execMissGroups(ctx context.Context, xc *xdsCache, grou
 	}
 	close(jobs)
 
-	for w := 0; w < workers; w++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+	for range workers {
+		wg.Go(func() {
 			for idx := range jobs {
 				if err := workCtx.Err(); err != nil {
 					recordErr(err)
@@ -511,7 +500,7 @@ func (store *cachedStore) execMissGroups(ctx context.Context, xc *xdsCache, grou
 				}
 				completed.Add(1)
 			}
-		}()
+		})
 	}
 	wg.Wait()
 

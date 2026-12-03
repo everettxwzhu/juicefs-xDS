@@ -35,6 +35,7 @@ import (
 	"errors"
 	"fmt"
 	"runtime"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -170,17 +171,11 @@ type opRing struct {
 func (r *opRing) len() int { return r.cnt }
 
 func (r *opRing) grow() {
-	newCap := len(r.buf) * 2
-	if newCap < 64 {
-		newCap = 64
-	}
+	newCap := max(len(r.buf)*2, 64)
 	nb := make([]queuedOp, newCap)
 	if r.cnt > 0 {
 		mask := len(r.buf) - 1
-		first := len(r.buf) - (r.head & mask)
-		if first > r.cnt {
-			first = r.cnt
-		}
+		first := min(len(r.buf)-(r.head&mask), r.cnt)
 		copy(nb, r.buf[r.head&mask:(r.head&mask)+first])
 		if first < r.cnt {
 			copy(nb[first:], r.buf[:r.cnt-first])
@@ -286,14 +281,12 @@ func Connect(cfg Config) (*Client, error) {
 	if cfg.QueueDepth <= 0 {
 		cfg.QueueDepth = defaultQueueDepth
 	}
-	if cfg.QueueDepth > int(C.XDS_SHM_DEFAULT_REQUEST_CAPACITY) {
-		cfg.QueueDepth = int(C.XDS_SHM_DEFAULT_REQUEST_CAPACITY)
-	}
+	cfg.QueueDepth = min(cfg.QueueDepth, int(C.XDS_SHM_DEFAULT_REQUEST_CAPACITY))
 
 	cname := C.CString(cfg.ServiceName)
 	defer C.free(unsafe.Pointer(cname))
 
-	var reqCaps uint64 = CapCPUBufferAlloc
+	reqCaps := CapCPUBufferAlloc
 	if cfg.RequireDirect {
 		reqCaps |= CapGPUDirect
 	}
@@ -308,10 +301,7 @@ func Connect(cfg Config) (*Client, error) {
 	if connectTO <= 0 {
 		connectTO = defaultTimeout
 	}
-	connectMs := connectTO / time.Millisecond
-	if connectMs < 1 {
-		connectMs = 1
-	}
+	connectMs := max(connectTO.Milliseconds(), 1)
 
 	var raw *C.xds_client_t
 	if rc := C.xds_client_connect_timeout(&opts, C.uint32_t(connectMs), &raw); rc != 0 {
@@ -1063,10 +1053,7 @@ func (c *Client) runLoop() {
 		// Prepare up to min(maxPumpBatch, maxQD - activeInflight, pending.len()) ops.
 		nSub := 0
 		if faultErr == nil && !stopping && len(pendingCtrls) == 0 && pending.len() > 0 {
-			avail := c.maxQD - len(inflight) - len(leaked)
-			if avail > maxPumpBatch {
-				avail = maxPumpBatch
-			}
+			avail := min(c.maxQD-len(inflight)-len(leaked), maxPumpBatch)
 			sliceBuf = sliceBuf[:0]
 			if now.IsZero() {
 				now = time.Now()
@@ -1130,10 +1117,7 @@ func (c *Client) runLoop() {
 					if rem <= 0 {
 						waitUs = 0
 					} else if us := rem.Microseconds(); us < int64(waitUs) {
-						if us < 1 {
-							us = 1
-						}
-						waitUs = uint32(us)
+						waitUs = uint32(max(us, 1))
 					}
 				}
 			} else if len(leaked) > 0 {
@@ -1142,8 +1126,7 @@ func (c *Client) runLoop() {
 		}
 
 		nDone, retry := c.pumpOnce(submitBuf[:nSub], submitMeta[:nSub], sliceBuf, &resultBuf, inflight, leaked, finishBatch, waitUs)
-		for i := len(retry) - 1; i >= 0; i-- {
-			q := retry[i]
+		for _, q := range slices.Backward(retry) {
 			q.batch.unsent++
 			pending.pushFront(q)
 		}
@@ -1194,7 +1177,7 @@ func (c *Client) pumpOnce(
 	nDone := c.pumpFn(submitOps, slices, resultBuf[:], waitUs)
 
 	var retry []queuedOp
-	for i := 0; i < len(submitOps); i++ {
+	for i := range submitOps {
 		rc := int(submitOps[i].submit_rc)
 		q := submitMeta[i]
 		if rc == 0 {
@@ -1222,7 +1205,7 @@ func (c *Client) pumpOnce(
 	}
 
 	if nDone > 0 {
-		for i := 0; i < nDone; i++ {
+		for i := range nDone {
 			res := resultBuf[i]
 			reqID := uint64(res.request_id)
 			if _, wasLeaked := leaked[reqID]; wasLeaked {
@@ -1305,7 +1288,7 @@ func newTestDispatcherClient(qd int, fn func(ops []testPumpOp, results []testPum
 			submitOps[i].request_id = C.uint64_t(goOps[i].RequestID)
 		}
 		if n > 0 {
-			for i := 0; i < n && i < len(resultBuf); i++ {
+			for i := range min(n, len(resultBuf)) {
 				resultBuf[i].request_id = C.uint64_t(goRes[i].RequestID)
 				resultBuf[i].status = C.int32_t(goRes[i].Status)
 				resultBuf[i].completed_bytes = C.uint64_t(goRes[i].CompletedBytes)

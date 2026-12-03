@@ -539,7 +539,7 @@ func TestXDSPinSafetyUnderConcurrentEviction(t *testing.T) {
 
 	const numSlices = 12
 	expected := make([][]byte, numSlices)
-	for i := 0; i < numSlices; i++ {
+	for i := range numSlices {
 		data := bytes.Repeat([]byte{byte(i + 1), byte(i ^ 0x5A)}, blockSize/2)
 		expected[i] = data
 		writeTestSlice(t, store, uint64(500+i), data)
@@ -548,10 +548,8 @@ func TestXDSPinSafetyUnderConcurrentEviction(t *testing.T) {
 	const workers = 8
 	var wg sync.WaitGroup
 	errCh := make(chan error, workers)
-	for w := 0; w < workers; w++ {
-		wg.Add(1)
-		go func(wid int) {
-			defer wg.Done()
+	for wid := range workers {
+		wg.Go(func() {
 			vram, devPtr := tr.allocVRAM(blockSize)
 			devBuf, err := store.RegisterDeviceBuffer(devPtr, uint64(len(vram)))
 			if err != nil {
@@ -560,7 +558,7 @@ func TestXDSPinSafetyUnderConcurrentEviction(t *testing.T) {
 			}
 			defer store.UnregisterDeviceBuffer(devBuf)
 
-			for iter := 0; iter < 24; iter++ {
+			for iter := range 24 {
 				idx := (wid + iter*3) % numSlices
 				clear(vram)
 				if err := store.ReadDeviceBatch(context.Background(), []DeviceReadReq{{
@@ -574,7 +572,7 @@ func TestXDSPinSafetyUnderConcurrentEviction(t *testing.T) {
 					return
 				}
 			}
-		}(w)
+		})
 	}
 	wg.Wait()
 	close(errCh)
@@ -592,7 +590,7 @@ func TestXDSPinSafetyUnderConcurrentEviction(t *testing.T) {
 	defer store.UnregisterDeviceBuffer(bigBuf)
 
 	reqs := make([]DeviceReadReq, 6)
-	for i := 0; i < 6; i++ {
+	for i := range 6 {
 		reqs[i] = DeviceReadReq{
 			SliceID: uint64(500 + i), SliceLen: blockSize, SliceOff: 0, Len: blockSize,
 			Dst: bigBuf, DstOff: uint64(i * blockSize),
@@ -601,7 +599,7 @@ func TestXDSPinSafetyUnderConcurrentEviction(t *testing.T) {
 	if err := store.ReadDeviceBatch(context.Background(), reqs); err != nil {
 		t.Fatalf("oversized mixed hit/miss batch failed: %v", err)
 	}
-	for i := 0; i < 6; i++ {
+	for i := range 6 {
 		if !bytes.Equal(bigVRAM[i*blockSize:(i+1)*blockSize], expected[i]) {
 			t.Fatalf("oversized batch block %d data mismatch", i)
 		}
@@ -653,7 +651,7 @@ func TestXDSBypassIsolationAndWriteback(t *testing.T) {
 	writeTestSlice(t, store, 600, payload)
 
 	r := store.NewReader(600, len(payload))
-	for pass := 0; pass < 2; pass++ {
+	for pass := range 2 {
 		p := NewOffPage(len(payload))
 		n, err := r.ReadAt(context.Background(), p, 0)
 		if err != nil || n != len(payload) || !bytes.Equal(p.Data, payload) {
@@ -753,7 +751,7 @@ func TestXDSBypassReusesLocalBCacheOnColdMiss(t *testing.T) {
 		t.Fatal("GPU read 611 data mismatch")
 	}
 	s611 := sliceForRead(611, len(dataB), store)
-	for i := 0; i < 2; i++ {
+	for i := range 2 {
 		if _, inBC := store.bcache.exist(s611.key(i)); inBC {
 			t.Fatalf("GPU cold read polluted native bcache with block %d", i)
 		}
@@ -848,7 +846,7 @@ func TestXDSBypassZeroBCacheSizeStillEnablesXDS(t *testing.T) {
 	defer store.UnregisterDeviceBuffer(devBuf)
 
 	// Cold then warm GPU read must still hit xDS with only 1 storage GET.
-	for pass := 0; pass < 2; pass++ {
+	for pass := range 2 {
 		clear(vram)
 		if err := store.ReadDeviceBatch(context.Background(), []DeviceReadReq{{
 			SliceID: 630, SliceLen: blockSize, SliceOff: 0, Len: blockSize, Dst: devBuf, DstOff: 0,
@@ -882,7 +880,7 @@ func (r *blockingReader) Read(p []byte) (int, error) {
 		return 0, io.EOF
 	}
 	n := min(len(p), r.left)
-	for i := 0; i < n; i++ {
+	for i := range n {
 		p[i] = r.fill
 	}
 	r.left -= n
@@ -1119,7 +1117,7 @@ func TestXDSCPUHitAndConcurrentMissNoDeadlock(t *testing.T) {
 	}
 
 	// Both concurrent misses must now complete cleanly.
-	for i := 0; i < 2; i++ {
+	for i := range 2 {
 		select {
 		case err := <-missDone:
 			if err != nil {
@@ -1133,10 +1131,8 @@ func TestXDSCPUHitAndConcurrentMissNoDeadlock(t *testing.T) {
 	// Step 5: Saturated mixed CPU + GPU concurrent stress on the 1-slot cache.
 	var wg sync.WaitGroup
 	errCh := make(chan error, 12)
-	for w := 0; w < 6; w++ {
-		wg.Add(2)
-		go func(wid int) {
-			defer wg.Done()
+	for wid := range 6 {
+		wg.Go(func() {
 			vram, ptr := tr.allocVRAM(blockSize)
 			dbuf, err := store.RegisterDeviceBuffer(ptr, blockSize)
 			if err != nil {
@@ -1144,7 +1140,7 @@ func TestXDSCPUHitAndConcurrentMissNoDeadlock(t *testing.T) {
 				return
 			}
 			defer store.UnregisterDeviceBuffer(dbuf)
-			for i := 0; i < 10; i++ {
+			for i := range 10 {
 				id := uint64(800 + (wid+i)%3)
 				if err := store.ReadDeviceBatch(context.Background(), []DeviceReadReq{{
 					SliceID: id, SliceLen: blockSize, SliceOff: 0, Len: blockSize, Dst: dbuf, DstOff: 0,
@@ -1154,10 +1150,9 @@ func TestXDSCPUHitAndConcurrentMissNoDeadlock(t *testing.T) {
 				}
 				_ = vram
 			}
-		}(w)
-		go func(wid int) {
-			defer wg.Done()
-			for i := 0; i < 10; i++ {
+		})
+		wg.Go(func() {
+			for i := range 10 {
 				id := uint64(800 + (wid+i+1)%3)
 				p := NewOffPage(blockSize)
 				_, err := store.NewReader(id, blockSize).ReadAt(context.Background(), p, 0)
@@ -1167,7 +1162,7 @@ func TestXDSCPUHitAndConcurrentMissNoDeadlock(t *testing.T) {
 					return
 				}
 			}
-		}(w)
+		})
 	}
 	wg.Wait()
 	close(errCh)
@@ -1496,7 +1491,7 @@ func TestXDSColdMissTwoPhaseWaveAndHighConcurrency(t *testing.T) {
 
 	const nSlices = 24
 	expected := make([][]byte, nSlices)
-	for i := 0; i < nSlices; i++ {
+	for i := range nSlices {
 		d := bytes.Repeat([]byte{byte(i + 7), byte(i ^ 0xA3)}, blockSize/2)
 		expected[i] = d
 		writeTestSlice(t, smallStore, uint64(1200+i), d)
@@ -1504,10 +1499,8 @@ func TestXDSColdMissTwoPhaseWaveAndHighConcurrency(t *testing.T) {
 
 	var wg sync.WaitGroup
 	errCh := make(chan error, 8)
-	for w := 0; w < 8; w++ {
-		wg.Add(1)
-		go func(wid int) {
-			defer wg.Done()
+	for wid := range 8 {
+		wg.Go(func() {
 			bufMem, ptr := smallTr.allocVRAM(4 * blockSize)
 			db, err := smallStore.RegisterDeviceBuffer(ptr, uint64(len(bufMem)))
 			if err != nil {
@@ -1515,9 +1508,9 @@ func TestXDSColdMissTwoPhaseWaveAndHighConcurrency(t *testing.T) {
 				return
 			}
 			defer smallStore.UnregisterDeviceBuffer(db)
-			for iter := 0; iter < 10; iter++ {
+			for iter := range 10 {
 				reqs := make([]DeviceReadReq, 4)
-				for j := 0; j < 4; j++ {
+				for j := range 4 {
 					sid := (wid*3 + iter + j) % nSlices
 					reqs[j] = DeviceReadReq{
 						SliceID: uint64(1200 + sid), SliceLen: blockSize, SliceOff: 0, Len: blockSize,
@@ -1528,7 +1521,7 @@ func TestXDSColdMissTwoPhaseWaveAndHighConcurrency(t *testing.T) {
 					errCh <- err
 					return
 				}
-				for j := 0; j < 4; j++ {
+				for j := range 4 {
 					sid := (wid*3 + iter + j) % nSlices
 					if !bytes.Equal(bufMem[j*blockSize:(j+1)*blockSize], expected[sid]) {
 						errCh <- errors.New("high-concurrency wave data mismatch")
@@ -1536,7 +1529,7 @@ func TestXDSColdMissTwoPhaseWaveAndHighConcurrency(t *testing.T) {
 					}
 				}
 			}
-		}(w)
+		})
 	}
 	wg.Wait()
 	close(errCh)
@@ -1649,7 +1642,7 @@ func TestXDSSparseStripingAndUnsortedOpReadVCoalescing(t *testing.T) {
 
 	// 1. 32 scattered 4 KiB sparse (SliceID==0) reads must stripe across zeroSlot and coalesce into 1 OpReadV.
 	var sparseReqs []DeviceReadReq
-	for i := 0; i < 32; i++ {
+	for i := range 32 {
 		sparseReqs = append(sparseReqs, DeviceReadReq{
 			SliceID: 0, Len: ioUnit, Dst: devBuf, DstOff: uint64(i*2) * ioUnit,
 		})
@@ -1668,7 +1661,7 @@ func TestXDSSparseStripingAndUnsortedOpReadVCoalescing(t *testing.T) {
 	}
 	zeros := make([]byte, ioUnit)
 	sentinels := bytes.Repeat([]byte{0xAA}, ioUnit)
-	for i := 0; i < 32; i++ {
+	for i := range 32 {
 		off := uint64(i*2) * ioUnit
 		if !bytes.Equal(vram[off:off+ioUnit], zeros) {
 			t.Fatalf("sparse page %d not zero-filled", i)
@@ -1746,7 +1739,7 @@ func TestXDSBatchedRMWParallelColdUnalignedAndCPUPoolCapFallback(t *testing.T) {
 
 	// 1. Cold unaligned safetensors spanning all 4 blocks exercises concurrent pinOrPopulateBlocks.
 	var unalReqs []DeviceReadReq
-	for i := 0; i < 8; i++ {
+	for i := range 8 {
 		unalReqs = append(unalReqs, DeviceReadReq{
 			SliceID:  2002,
 			SliceLen: totalSize,
@@ -1770,7 +1763,7 @@ func TestXDSBatchedRMWParallelColdUnalignedAndCPUPoolCapFallback(t *testing.T) {
 		vram[i] = 0xD7
 	}
 	var tailReqs []DeviceReadReq
-	for i := 0; i < 32; i++ {
+	for i := range 32 {
 		// 6144 B = 4096 B aligned + 2048 B tail RMW, spaced every 8 KiB so tails touch distinct 4K sectors.
 		off := i * (8 << 10)
 		tailReqs = append(tailReqs, DeviceReadReq{
@@ -1809,7 +1802,7 @@ func TestXDSBatchedRMWParallelColdUnalignedAndCPUPoolCapFallback(t *testing.T) {
 	}
 	var packedReqs []DeviceReadReq
 	var foff, doff = 777, uint64(513)
-	for i := 0; i < 16; i++ {
+	for i := range 16 {
 		sz := 6144 + (i%3)*512
 		packedReqs = append(packedReqs, DeviceReadReq{
 			SliceID:  2002,
@@ -1843,7 +1836,7 @@ func TestXDSBatchedRMWParallelColdUnalignedAndCPUPoolCapFallback(t *testing.T) {
 	existing := len(xc.cpuAll)
 	xc.cpuMu.Unlock()
 	held := make([]*xdsCPUBuf, 0, existing)
-	for i := 0; i < existing; i++ {
+	for i := range existing {
 		b, err := xc.acquireCPUBuf(context.Background())
 		if err != nil {
 			t.Fatalf("acquire existing cbuf %d: %v", i, err)
@@ -1902,7 +1895,7 @@ func TestXDSConcurrentAndAliasedRMWPreservesAllUpdates(t *testing.T) {
 		if err := store.ReadDeviceBatch(context.Background(), reqs); err != nil {
 			t.Fatalf("aliased batch RMW failed: %v", err)
 		}
-		for i := 0; i < 200; i++ {
+		for i := range 200 {
 			if vram[i] != 0 {
 				t.Fatalf("aliased batch lost update at byte %d: got 0x%02x want 0x00", i, vram[i])
 			}
@@ -1941,7 +1934,7 @@ func TestXDSConcurrentAndAliasedRMWPreservesAllUpdates(t *testing.T) {
 		if err := store.ReadDeviceBatch(context.Background(), reqs); err != nil {
 			t.Fatalf("shifted alias batch RMW failed: %v", err)
 		}
-		for i := 0; i < 100; i++ {
+		for i := range 100 {
 			if vram[i] != 0 {
 				t.Fatalf("shifted alias lost bufA update at %d: got 0x%02x", i, vram[i])
 			}
@@ -2007,15 +2000,12 @@ func TestXDSConcurrentAndAliasedRMWPreservesAllUpdates(t *testing.T) {
 
 		var wg sync.WaitGroup
 		errCh := make(chan error, 2)
-		wg.Add(2)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			errCh <- s1.ReadDeviceBatch(context.Background(), []DeviceReadReq{{SliceID: 0, Len: 100, Dst: b1, DstOff: 0}})
-		}()
-		go func() {
-			defer wg.Done()
+		})
+		wg.Go(func() {
 			errCh <- s2.ReadDeviceBatch(context.Background(), []DeviceReadReq{{SliceID: 0, Len: 100, Dst: b2, DstOff: 100}})
-		}()
+		})
 		wg.Wait()
 		close(errCh)
 		for err := range errCh {
@@ -2023,7 +2013,7 @@ func TestXDSConcurrentAndAliasedRMWPreservesAllUpdates(t *testing.T) {
 				t.Fatalf("concurrent RMW error: %v", err)
 			}
 		}
-		for i := 0; i < 200; i++ {
+		for i := range 200 {
 			if vram[i] != 0 {
 				t.Fatalf("concurrent RMW lost update at byte %d: got 0x%02x want 0x00", i, vram[i])
 			}
@@ -2100,9 +2090,7 @@ func TestXDSConcurrentAndAliasedRMWPreservesAllUpdates(t *testing.T) {
 
 			errCh := make(chan error, 2)
 			var wg sync.WaitGroup
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
+			wg.Go(func() {
 				if serialRMW {
 					errCh <- store.xds.writeDeviceSubSectorRMW(context.Background(), bufB, 3584, []byte{0x55})
 				} else {
@@ -2110,17 +2098,15 @@ func TestXDSConcurrentAndAliasedRMWPreservesAllUpdates(t *testing.T) {
 						SliceID: 2005, SliceLen: blockSize, SliceOff: 0, Len: 1, Dst: bufB, DstOff: 3584,
 					}})
 				}
-			}()
+			})
 
 			// Wait until B has saved its old sector snapshot into staging, then fire A's aligned read.
 			<-rmwSaved
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
+			wg.Go(func() {
 				errCh <- store.ReadDeviceBatch(context.Background(), []DeviceReadReq{{
 					SliceID: 0, Len: ioUnit, Dst: bufA, DstOff: 0,
 				}})
-			}()
+			})
 
 			wg.Wait()
 			close(errCh)
@@ -2129,7 +2115,7 @@ func TestXDSConcurrentAndAliasedRMWPreservesAllUpdates(t *testing.T) {
 					t.Fatalf("concurrent aligned vs shifted RMW failed: %v", err)
 				}
 			}
-			for i := 0; i < ioUnit; i++ {
+			for i := range ioUnit {
 				if vram[i] != 0 {
 					t.Fatalf("byte %d = 0x%02x, want 0x00 (shifted RMW clobbered aligned read!)", i, vram[i])
 				}
@@ -2288,7 +2274,7 @@ func TestXDSCacheCloseDoesNotHangWhenAllocCPUBufferStalls(t *testing.T) {
 
 	// Exhaust all 4 preallocated CPU buffers so the next acquireCPUBuf calls AllocCPUBuffer.
 	held := make([]*xdsCPUBuf, 0, defaultXDSPrealloc)
-	for i := 0; i < defaultXDSPrealloc; i++ {
+	for i := range defaultXDSPrealloc {
 		b, err := xc.acquireCPUBuf(context.Background())
 		if err != nil {
 			t.Fatalf("acquire prealloc %d: %v", i, err)

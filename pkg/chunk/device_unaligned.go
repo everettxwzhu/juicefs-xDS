@@ -82,7 +82,7 @@ func (m dstStripeMask) lockAll(exclusive bool) {
 	if m == (dstStripeMask{}) {
 		return
 	}
-	for w := 0; w < 4; w++ {
+	for w := range 4 {
 		for b := m[w]; b != 0; b &= b - 1 {
 			s := w*64 + bits.TrailingZeros64(b)
 			if exclusive {
@@ -456,10 +456,8 @@ func (store *cachedStore) pinOrPopulateBlocks(ctx context.Context, xc *xdsCache,
 	}
 	close(jobs)
 
-	for w := 0; w < workers; w++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+	for range workers {
+		wg.Go(func() {
 			for idx := range jobs {
 				if err := workCtx.Err(); err != nil {
 					recordErr(err)
@@ -473,7 +471,7 @@ func (store *cachedStore) pinOrPopulateBlocks(ctx context.Context, xc *xdsCache,
 				}
 				pinned[idx] = e
 			}
-		}()
+		})
 	}
 	wg.Wait()
 	if firstErr == nil {
@@ -752,7 +750,7 @@ func (store *cachedStore) execRMWBatch(ctx context.Context, xc *xdsCache, rmwSeg
 		// ExecOps #1: Copy partial VRAM sectors -> staging[0 .. partialCnt*ioUnit).
 		if partialCnt > 0 {
 			vramSaveOps := make([]xdsclient.IOOp, partialCnt)
-			for j := 0; j < partialCnt; j++ {
+			for j := range partialCnt {
 				sec := &wave[order[j]]
 				vramSaveOps[j] = xdsclient.IOOp{
 					Kind:         xdsclient.OpWrite,
@@ -800,7 +798,7 @@ func (store *cachedStore) execRMWBatch(ctx context.Context, xc *xdsCache, rmwSeg
 		pinned = nil
 
 		// CPU Patch step: apply patches directly from cbuf[halfBytes..] into cbuf[0..M*ioUnit).
-		for j := 0; j < m; j++ {
+		for j := range m {
 			sec := &wave[order[j]]
 			secBaseInBuf := uint64(j) * ioUnit
 			for _, p := range sec.patches {
@@ -848,7 +846,7 @@ func (store *cachedStore) execRMWBatch(ctx context.Context, xc *xdsCache, rmwSeg
 
 		// ExecOps #4: Coalesced P2P DMA from staging[0..M*ioUnit) -> target VRAM sectors.
 		p2pOps := make([]xdsclient.IOOp, 0, m)
-		for j := 0; j < m; j++ {
+		for j := range m {
 			sec := &wave[order[j]]
 			p2pOps = appendCoalescedReadOp(
 				p2pOps, xc.slotSize, st.blob, st.off+uint64(j)*ioUnit, ioUnit,

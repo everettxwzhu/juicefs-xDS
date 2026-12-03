@@ -125,7 +125,7 @@ func (s *fakeDeviceChunkStore) ReadDeviceBatch(ctx context.Context, reqs []chunk
 			clear(target)
 			continue
 		}
-		reader := s.ChunkStore.NewReader(r.SliceID, r.SliceLen)
+		reader := s.NewReader(r.SliceID, r.SliceLen)
 		p := chunk.NewOffPage(r.Len)
 		got := 0
 		for got < r.Len {
@@ -306,10 +306,8 @@ func TestDeviceReadMultiChunkSparseDirtyFlushAndBatch(t *testing.T) {
 	const threads = 8
 	var wg sync.WaitGroup
 	errCh := make(chan error, threads)
-	for g := 0; g < threads; g++ {
-		wg.Add(1)
-		go func(id int) {
-			defer wg.Done()
+	for id := range threads {
+		wg.Go(func() {
 			tvram, tptr := devStore.allocVRAM(16 << 10)
 			tbuf, eno := jfs.RegisterDeviceBuffer(tptr, uint64(len(tvram)))
 			if eno != 0 {
@@ -326,7 +324,7 @@ func TestDeviceReadMultiChunkSparseDirtyFlushAndBatch(t *testing.T) {
 			if !bytes.Equal(tvram, partA[off:off+(16<<10)]) {
 				errCh <- syscall.EIO
 			}
-		}(g)
+		})
 	}
 	wg.Wait()
 	close(errCh)
@@ -428,7 +426,7 @@ func TestDeviceBatchFragmentedBinarySearchAndMultiFile(t *testing.T) {
 	if eno != 0 {
 		t.Fatalf("create /frag.bin: %s", eno)
 	}
-	for i := 0; i < numSlices; i++ {
+	for i := range numSlices {
 		if _, eno := ff.Write(ctx, expected[i*sliceSize:(i+1)*sliceSize]); eno != 0 {
 			t.Fatalf("write slice %d: %s", i, eno)
 		}
@@ -505,7 +503,7 @@ func TestDeviceBatchFragmentedBinarySearchAndMultiFile(t *testing.T) {
 	const nFiles = 20
 	files := make([]*File, nFiles)
 	multiReqs := make([]DeviceFileReadReq, nFiles)
-	for i := 0; i < nFiles; i++ {
+	for i := range nFiles {
 		p := fmt.Sprintf("/cold_%02d.bin", i)
 		wf, eno := jfs.Create(ctx, p, 0666, 022)
 		if eno != 0 {
@@ -528,7 +526,7 @@ func TestDeviceBatchFragmentedBinarySearchAndMultiFile(t *testing.T) {
 	if eno != 0 {
 		t.Fatalf("parallel cold meta PreadDeviceBatch: %s", eno)
 	}
-	for i := 0; i < nFiles; i++ {
+	for i := range nFiles {
 		if mCounts[i] != 4096 || !bytes.Equal(vram[i*4096:(i+1)*4096], bytes.Repeat([]byte{byte(i + 1)}, 4096)) {
 			t.Fatalf("parallel cold meta file %d mismatch", i)
 		}

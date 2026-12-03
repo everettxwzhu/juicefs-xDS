@@ -218,13 +218,8 @@ func newXDSCacheWithTransport(client xdsTransport, config *Config) (*xdsCache, e
 	}
 	maxBlobs := serviceBlobs
 	if config.XDSCacheSize > 0 {
-		wantBlobs := int((config.XDSCacheSize + meta.BlobSizeBytes - 1) / meta.BlobSizeBytes)
-		if wantBlobs < 1 {
-			wantBlobs = 1
-		}
-		if wantBlobs < maxBlobs {
-			maxBlobs = wantBlobs
-		}
+		wantBlobs := max(int((config.XDSCacheSize+meta.BlobSizeBytes-1)/meta.BlobSizeBytes), 1)
+		maxBlobs = min(maxBlobs, wantBlobs)
 	}
 	totalSlots := uint64(maxBlobs) * uint64(slotsPerBlob)
 	if totalSlots < xdsReservedSlots+1 {
@@ -244,9 +239,7 @@ func newXDSCacheWithTransport(client xdsTransport, config *Config) (*xdsCache, e
 	if config.MaxDownload > 0 {
 		poolCap = min(config.MaxDownload, maxXDSCPUPoolCap)
 	}
-	if poolCap < 2 {
-		poolCap = 2
-	}
+	poolCap = max(poolCap, 2)
 
 	c := &xdsCache{
 		client:        client,
@@ -299,7 +292,7 @@ func (c *xdsCache) initReservedSlots() error {
 		blobIdx := uint32(len(c.blobs))
 		c.blobs = append(c.blobs, h)
 		base := blobIdx * c.slotsPerBlb
-		for i := uint32(0); i < c.slotsPerBlb; i++ {
+		for i := range c.slotsPerBlb {
 			c.freeSlots = append(c.freeSlots, base+i)
 		}
 		return nil
@@ -328,7 +321,7 @@ func (c *xdsCache) initReservedSlots() error {
 
 	// Pre-allocate bounded CPU buffers so early concurrent fills avoid control-plane allocations.
 	initCPUs := min(c.cpuPoolCap, defaultXDSPrealloc)
-	for i := 0; i < initCPUs; i++ {
+	for range initCPUs {
 		raw, err := c.client.AllocCPUBuffer(c.slotSize)
 		if err != nil {
 			if len(c.cpuAll) > 0 {
@@ -811,21 +804,12 @@ func (c *xdsCache) pinBatch(tasks []alignedBlockTask) (pinnedPtr *[]*xdsEntry, h
 			hitOps = appendCoalescedReadOp(hitOps, c.slotSize, e.blobHandle, e.blobOff+t.blockOff, t.length, t.dstRef, t.dstOff)
 			hitCnt++
 			hitBytes += int64(t.length)
-			if !manySlots {
-				seen := false
-				for j := 0; j < nSlots; j++ {
-					if uniqSlots[j] == e {
-						seen = true
-						break
-					}
-				}
-				if !seen {
-					if nSlots < len(uniqSlots) {
-						uniqSlots[nSlots] = e
-						nSlots++
-					} else {
-						manySlots = true
-					}
+			if !manySlots && !slices.Contains(uniqSlots[:nSlots], e) {
+				if nSlots < len(uniqSlots) {
+					uniqSlots[nSlots] = e
+					nSlots++
+				} else {
+					manySlots = true
 				}
 			}
 			continue
@@ -950,7 +934,7 @@ func (c *xdsCache) acquireSlot(ctx context.Context) (uint32, uintptr, uint64, er
 			blobIdx := uint32(len(c.blobs))
 			c.blobs = append(c.blobs, h)
 			base := blobIdx * c.slotsPerBlb
-			for i := uint32(0); i < c.slotsPerBlb; i++ {
+			for i := range c.slotsPerBlb {
 				c.freeSlots = append(c.freeSlots, base+i)
 			}
 			c.cond.Broadcast()

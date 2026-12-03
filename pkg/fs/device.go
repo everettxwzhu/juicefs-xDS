@@ -496,10 +496,7 @@ func (f *File) appendDeviceSliceReqs(ctx meta.Context, buf *chunk.DeviceBuffer, 
 	for rem > 0 {
 		chunkIdx := uint32(off >> meta.ChunkBits)
 		chunkOff := uint32(off % meta.ChunkSize)
-		chunkTake := uint64(meta.ChunkSize - chunkOff)
-		if chunkTake > rem {
-			chunkTake = rem
-		}
+		chunkTake := min(uint64(meta.ChunkSize-chunkOff), rem)
 
 		var cs cachedChunkSlices
 		if resolveChunk != nil {
@@ -542,10 +539,7 @@ func (f *File) appendDeviceSliceReqs(ctx meta.Context, buf *chunk.DeviceBuffer, 
 		for i := startIdx; i < len(slices); i++ {
 			s := &slices[i]
 			if curOff < pos+s.Len {
-				take := uint64(pos + s.Len - curOff)
-				if take > chunkTake-read {
-					take = chunkTake - read
-				}
+				take := min(uint64(pos+s.Len-curOff), chunkTake-read)
 				if s.Id == 0 {
 					*out = append(*out, chunk.DeviceReadReq{
 						SliceID: 0,
