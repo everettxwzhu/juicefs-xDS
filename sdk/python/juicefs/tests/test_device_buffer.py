@@ -783,7 +783,12 @@ class TestDeviceBufferSDK(unittest.TestCase):
         t0_raw = struct.pack("<16f", *[float(i) for i in range(16)])
         t1_raw = struct.pack("<12f", *[float(100 + i) for i in range(12)])
         z0, z1 = _torch_save_zip("FloatStorage", (4, 4), (4, 1), t0_raw), _torch_save_zip("FloatStorage", (3, 4), (4, 1), t1_raw)
-        FakeTorch, cli = _make_xds_mock_env({"/ckpt/__0_0.distcp": z0 + z1 + b"meta"})
+        FakeTorch, cli = _make_xds_mock_env({"/ckpt/__0_0.distcp": z0 + z1 + b"meta" + b"tiny"})
+        try:
+            from torch.distributed.checkpoint.planner import LoadItemType
+            tensor_type, byte_io_type = LoadItemType.TENSOR, LoadItemType.BYTE_IO
+        except ImportError:
+            tensor_type, byte_io_type = "TENSOR", "BYTE_IO"
 
         class _SInfo:
             def __init__(self, rel, off, ln): self.relative_path, self.offset, self.length, self.transform_descriptors = rel, off, ln, None
@@ -802,7 +807,7 @@ class TestDeviceBufferSDK(unittest.TestCase):
             def resolve_tensor(self, req): return dst0 if req.storage_index == "k0" else dst1
             def commit_tensor(self, req, tensor): committed.append(req.storage_index)
 
-        # Subclass to observe super().read_data() delegation for BYTE_IO fallback
+        # Subclass to observe super().read_data() delegation for BYTE_IO and short non-ZIP fallback
         base_cls = jdcp.JuiceFSXDSStorageReader.__bases__[0]
         orig_super_read = getattr(base_cls, "read_data", None)
 
@@ -819,8 +824,14 @@ class TestDeviceBufferSDK(unittest.TestCase):
                 "k0": _SInfo("__0_0.distcp", 0, len(z0)),
                 "k1": _SInfo("__0_0.distcp", len(z0), len(z1)),
                 "k2": _SInfo("__0_0.distcp", len(z0) + len(z1), 4),
+                "k3": _SInfo("__0_0.distcp", len(z0) + len(z1) + 4, 4),  # short (<22B) non-ZIP TENSOR item
             }
-            plan = _Plan([_Req("TENSOR", "k0", (0, 0), (4, 4)), _Req("TENSOR", "k1", (1, 1), (2, 2)), _Req("BYTE_IO", "k2", (), ())])
+            plan = _Plan([
+                _Req(tensor_type, "k0", (0, 0), (4, 4)),
+                _Req(tensor_type, "k1", (1, 1), (2, 2)),
+                _Req(byte_io_type, "k2", (), ()),
+                _Req(tensor_type, "k3", (0, 0), (2, 2)),
+            ])
             reader.read_data(plan, _Planner()).result()
         finally:
             if orig_super_read is None:
@@ -830,8 +841,8 @@ class TestDeviceBufferSDK(unittest.TestCase):
 
         self.assertEqual(dst0.tobytes(), t0_raw)
         self.assertEqual(dst1.tobytes(), struct.pack("<4f", 105.0, 106.0, 109.0, 110.0))
-        self.assertEqual((committed, fallback_seen), (["k0", "k1"], ["k2"]))
-        self.assertEqual((reader.last_stats["xds_items"], reader.last_stats["fallback_items"]), (2, 1))
+        self.assertEqual((committed, fallback_seen), (["k0", "k1"], ["k2", "k3"]))
+        self.assertEqual((reader.last_stats["xds_items"], reader.last_stats["fallback_items"]), (2, 2))
         self.assertEqual(len(cli.batch_calls), 1)
 
     def test_xds_runtime_rank_and_world_size_propagation(self):

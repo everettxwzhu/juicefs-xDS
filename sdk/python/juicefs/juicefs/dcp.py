@@ -16,6 +16,7 @@
 
 import collections
 from concurrent.futures import Future
+import errno
 import io
 import pickle
 import posixpath
@@ -56,7 +57,7 @@ class _BoundedFileView(io.RawIOBase):
     def seek(self, offset: int, whence: int = io.SEEK_SET) -> int:
         pos = offset if whence == io.SEEK_SET else (self._pos + offset if whence == io.SEEK_CUR else self._len + offset)
         if pos < 0:
-            raise ValueError("negative seek position")
+            raise OSError(errno.EINVAL, "negative seek position")
         self._pos = pos
         return pos
 
@@ -94,10 +95,12 @@ def _storage_dtypes(torch):
 
 def _parse_torch_save_zip_header(fobj, item_offset: int, item_length: int, torch):
     """Locate uncompressed raw tensor bytes in a ``torch.save`` ZIP entry without reading payload."""
+    if item_length < 22:
+        return None
     dtypes = _storage_dtypes(torch)
     try:
         zf = zipfile.ZipFile(_BoundedFileView(fobj, item_offset, item_length), mode="r")
-    except zipfile.BadZipFile:
+    except (zipfile.BadZipFile, OSError):
         return None
 
     with zf:
@@ -246,6 +249,8 @@ class JuiceFSXDSStorageReader(_dcp_base_class()):
                 )
 
             dma_s, total_bytes, xds_items, batch_calls, dma_calls = 0.0, 0, 0, 0, 0
+            root_prefix = jfs_root.rstrip("/") or "/"
+            open_rel = lambda rel: cli.open(posixpath.join(root_prefix, rel.lstrip("/")), "rb")
             for dev, rel_map in gpu_by_dev.values():
                 rel_list = list(rel_map)
                 file_spans = [(i, rel_map[rp]) for i, rp in enumerate(rel_list)]
@@ -259,7 +264,7 @@ class JuiceFSXDSStorageReader(_dcp_base_class()):
                         if fidx > 0:
                             sync_device(torch, dev)
                         td0 = time.perf_counter()
-                        exec_fill_batch(cli, open_files, lambda idx: open_files[rel_list[idx]], arena.dev_buf,
+                        exec_fill_batch(cli, open_files, open_rel, arena.dev_buf,
                                         [(rel_list[fi], ao, bo, wl, its) for fi, ao, bo, wl, its in windows])
                         dma_s += time.perf_counter() - td0
                         batch_calls += 1
