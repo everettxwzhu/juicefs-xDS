@@ -348,6 +348,12 @@ class Client(object):
         self.h = self.lib.jfs_init(0, 0, name.encode(), jsonConf.encode(), user.pw_name.encode(), ','.join(groups).encode(), superuser.pw_name.encode(), b'')
         self._dev_bufs = weakref.WeakSet()
 
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        self.close(terminate=False)
+
     def __del__(self):
         try:
             self.close(terminate=False)
@@ -801,6 +807,16 @@ class Client(object):
         arr_ptr = cast(byref(c_char.from_buffer(buf)), _DEV_READ_REQ_PTR)
         self.lib.jfs_pread_device_batch(c_int64(_tid()), c_int64(self.h), arr_ptr, c_int32(n))
         return memoryview(buf)[:need].cast('q')[5::6].tolist()
+
+    def iter_safetensors_device(self, path, device=None, slab_size=None, *, filter_fn=None, stats=None):
+        """Stream ``(name, device_tensor)`` from JuiceFS safetensors via xDS P2P DMA."""
+        from .safetensors import iter_safetensors_device
+        return iter_safetensors_device(self, path, device=device, slab_size=slab_size, filter_fn=filter_fn, stats=stats)
+
+    def load_safetensors_device(self, path, device=None, slab_size=None, *, filter_fn=None, stats=None):
+        """Load JuiceFS safetensors file(s) into a dict of owning accelerator tensors via xDS."""
+        from .safetensors import load_safetensors_device
+        return load_safetensors_device(self, path, device=device, slab_size=slab_size, filter_fn=filter_fn, stats=stats)
 
 
 class _File(object):

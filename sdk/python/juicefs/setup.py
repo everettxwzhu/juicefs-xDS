@@ -17,5 +17,8 @@ setup(
         'fsspec.specs': [
             'jfs = juicefs.JuiceFS',
         ],
+        'vllm.general_plugins': [
+            'juicefs_xds = juicefs.vllm_loader:register_vllm_plugin',
+        ],
     },
 )
