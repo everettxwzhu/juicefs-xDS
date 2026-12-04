@@ -354,12 +354,21 @@ def _client_is_healthy(cli) -> bool:
 
 def get_or_create_client(
     *, name: str, meta: str, xds_service: str, xds_cache_size=None, xds_queue_depth=None,
-    xds_rank=None, xds_world_size=None, client_factory=None,
+    xds_rank=None, xds_world_size=None, open_cache=None, cache_dir=None, cache_size=None,
+    client_factory=None,
 ):
     cache_sz = str(xds_cache_size if xds_cache_size is not None else os.environ.get("JUICEFS_XDS_CACHE_SIZE", "0"))
     q_depth = int(xds_queue_depth if xds_queue_depth is not None else os.environ.get("JUICEFS_XDS_QUEUE_DEPTH", "64"))
     rank, world_size = resolve_xds_rank_world(xds_rank, xds_world_size)
-    key = (str(name), str(meta), str(xds_service), cache_sz, q_depth, rank, world_size)
+    # Default open_cache="0" preserves close-to-open consistency when checkpoints or files
+    # are overwritten via FUSE; immutable read-only workloads may opt in via JUICEFS_XDS_OPEN_CACHE.
+    eff_open_cache = str(open_cache if open_cache is not None else os.environ.get("JUICEFS_XDS_OPEN_CACHE", "0"))
+    eff_bcache_dir = str(cache_dir if cache_dir is not None else os.environ.get("JUICEFS_XDS_BCACHE_DIR", "memory"))
+    eff_bcache_sz = str(cache_size if cache_size is not None else os.environ.get("JUICEFS_XDS_BCACHE_SIZE", "0"))
+    key = (
+        str(name), str(meta), str(xds_service), cache_sz, q_depth, rank, world_size,
+        eff_open_cache, eff_bcache_dir, eff_bcache_sz,
+    )
     stale_cli = None
     with _POOL_LOCK:
         existing = _CLIENT_CACHE.get(key)
@@ -386,7 +395,8 @@ def get_or_create_client(
         cli = client_factory(
             name=name, meta=meta, xds_service=xds_service,
             xds_cache_size=cache_sz, xds_rank=rank, xds_world_size=world_size,
-            xds_queue_depth=q_depth, cache_size="0", open_cache="300s", no_usage_report=True,
+            xds_queue_depth=q_depth, cache_dir=eff_bcache_dir, cache_size=eff_bcache_sz,
+            open_cache=eff_open_cache, no_usage_report=True,
         )
         _CLIENT_CACHE[key] = cli
         return cli
@@ -395,6 +405,7 @@ def get_or_create_client(
 def resolve_client_and_path(
     path, *, client=None, mount_point=None, meta=None, volume=None, subdir=None,
     xds_service=None, xds_cache_size=None, xds_queue_depth=None, xds_rank=None, xds_world_size=None,
+    open_cache=None, cache_dir=None, cache_size=None,
     strict: bool = False, proc_mounts_path: str = "/proc/mounts", client_factory=None,
 ):
     resolved = resolve_jfs_path(path, mount_point=mount_point, volume=volume, subdir=subdir, proc_mounts_path=proc_mounts_path)
@@ -419,6 +430,7 @@ def resolve_client_and_path(
         name=use_vol, meta=use_meta, xds_service=use_svc,
         xds_cache_size=xds_cache_size, xds_queue_depth=xds_queue_depth,
         xds_rank=xds_rank, xds_world_size=xds_world_size,
+        open_cache=open_cache, cache_dir=cache_dir, cache_size=cache_size,
         client_factory=client_factory,
     )
     return cli, jfs_path

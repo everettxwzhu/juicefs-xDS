@@ -172,6 +172,9 @@ def register_vllm_plugin() -> None:
                     xds_queue_depth=cfg.get("xds_queue_depth"),
                     xds_rank=xds_rank,
                     xds_world_size=xds_world,
+                    open_cache=cfg.get("open_cache"),
+                    cache_dir=cfg.get("cache_dir"),
+                    cache_size=cfg.get("cache_size"),
                     stats=stats,
                 ):
                     yield source.prefix + name, tensor

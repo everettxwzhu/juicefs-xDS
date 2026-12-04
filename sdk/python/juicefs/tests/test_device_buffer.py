@@ -930,6 +930,52 @@ class TestDeviceBufferSDK(unittest.TestCase):
             xrt.shutdown_xds_runtime()
             self.assertIn((2, True), closed_terms)
 
+    def test_xds_runtime_open_cache_default_and_bcache_passthrough(self):
+        from unittest import mock
+        from juicefs import xds_runtime as xrt
+
+        captured = []
+
+        class _CapClient:
+            def __init__(self, **kw):
+                self.h = len(captured) + 1
+                self.kw = kw
+                captured.append(kw)
+
+            def close(self, terminate=False):
+                self.h = 0
+
+        try:
+            with mock.patch.dict(os.environ, {}, clear=True):
+                c_def = xrt.get_or_create_client(name="v", meta="m", xds_service="svc", client_factory=_CapClient)
+                self.assertEqual(c_def.kw["open_cache"], "0")
+                self.assertEqual(c_def.kw["cache_dir"], "memory")
+                self.assertEqual(c_def.kw["cache_size"], "0")
+
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "JUICEFS_XDS_OPEN_CACHE": "60s",
+                    "JUICEFS_XDS_BCACHE_DIR": "/var/jfsCache",
+                    "JUICEFS_XDS_BCACHE_SIZE": "10G",
+                },
+                clear=True,
+            ):
+                c_env = xrt.get_or_create_client(name="v", meta="m", xds_service="svc", client_factory=_CapClient)
+                self.assertIsNot(c_env, c_def)
+                self.assertEqual(c_env.kw["open_cache"], "60s")
+                self.assertEqual(c_env.kw["cache_dir"], "/var/jfsCache")
+                self.assertEqual(c_env.kw["cache_size"], "10G")
+
+            c_exp = xrt.get_or_create_client(
+                name="v", meta="m", xds_service="svc",
+                open_cache="120s", cache_dir="/mnt/cache", cache_size="4G",
+                client_factory=_CapClient,
+            )
+            self.assertEqual((c_exp.kw["open_cache"], c_exp.kw["cache_dir"], c_exp.kw["cache_size"]), ("120s", "/mnt/cache", "4G"))
+        finally:
+            xrt.shutdown_xds_runtime()
+
 
 if __name__ == "__main__":
     unittest.main()
