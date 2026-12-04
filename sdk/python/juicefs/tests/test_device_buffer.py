@@ -976,6 +976,71 @@ class TestDeviceBufferSDK(unittest.TestCase):
         finally:
             xrt.shutdown_xds_runtime()
 
+    @unittest.skipUnless(hasattr(os, "fork"), "POSIX fork required")
+    def test_fork_safety_child_does_not_touch_parent_handles_or_deadlock(self):
+        from juicefs import xds_runtime as xrt
+
+        class TrackForkLib(FakeLib):
+            def __init__(self):
+                super().__init__()
+                self.child_calls = []
+
+            def jfs_unregister_device_buffer(self, tid, h, handle):
+                self.child_calls.append("unreg")
+                return super().jfs_unregister_device_buffer(tid, h, handle)
+
+            def jfs_term(self, tid, h, terminate):
+                self.child_calls.append("term")
+                return 0
+
+        lib = TrackForkLib()
+        cli = FakeClient(lib, 909)
+        cli._pid = os.getpid()
+        buf = cli.register_device_buffer(0x100000, 4096)
+
+        with xrt._POOL_LOCK:
+            xrt._CLIENT_CACHE[("fork_test",)] = cli
+
+        old_loaded_pid = jfs._LIBJFS_LOADED_PID
+        jfs._LIBJFS_LOADED_PID = os.getpid()
+        try:
+            pid = os.fork()
+            if pid == 0:
+                code = 0
+                try:
+                    # 1. Runtime caches were cleared in child without calling parent close/unregister.
+                    assert not xrt._CLIENT_CACHE, f"expected empty _CLIENT_CACHE in child, got {xrt._CLIENT_CACHE}"
+                    assert not lib.child_calls, f"unexpected parent lib calls on fork: {lib.child_calls}"
+                    # 2. Using parent Client or loading JuiceFSLib after parent init raises RuntimeError.
+                    for fn in (
+                        lambda: cli.register_device_buffer(0x200000, 4096),
+                        lambda: cli.pread_device_batch([(1, 0, buf, 0, 4096)]),
+                        lambda: jfs.JuiceFSLib(),
+                    ):
+                        try:
+                            fn()
+                            code = 2
+                        except RuntimeError:
+                            pass
+                    # 3. Closing inherited handles in child is a safe no-op and never touches parent lib.
+                    buf.close()
+                    cli.close(terminate=True)
+                    xrt.shutdown_xds_runtime()
+                    assert not lib.child_calls, f"child close invoked parent lib: {lib.child_calls}"
+                except Exception:
+                    code = 1
+                os._exit(code)
+
+            _, status = os.waitpid(pid, 0)
+            self.assertTrue(os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0, f"fork child failed: status={status}")
+            # Parent handle & buffer remain intact and clean up normally.
+            self.assertFalse(buf.closed)
+            buf.close()
+            self.assertEqual(lib.unregister_calls, 1)
+        finally:
+            jfs._LIBJFS_LOADED_PID = old_loaded_pid
+            xrt._CLIENT_CACHE.pop(("fork_test",), None)
+
 
 if __name__ == "__main__":
     unittest.main()

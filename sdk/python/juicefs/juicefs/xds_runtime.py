@@ -250,6 +250,7 @@ class DeviceArena:
         self.device = resolve_torch_device(self._torch, device)
         self.io_unit = client_io_unit(client)
         self.lock = threading.RLock()
+        self._pid = os.getpid()
         self._raw = self.slab = self.dev_buf = None
         self.size = 0
         self.closed = False
@@ -294,6 +295,12 @@ class DeviceArena:
         return self.slab.narrow(0, pad, nbytes)
 
     def close(self) -> None:
+        if getattr(self, "_pid", None) not in (None, os.getpid()):
+            # Never synchronize parent accelerator context or unregister parent buffer after fork.
+            self.closed = True
+            self._raw = self.slab = self.dev_buf = None
+            self.size = 0
+            return
         with self.lock:
             if self.closed:
                 return
@@ -485,5 +492,20 @@ def shutdown_xds_runtime() -> None:
         except Exception:
             pass
 
+
+def _reset_runtime_after_fork() -> None:
+    """Drop inherited parent clients/arenas in forked children without touching parent handles."""
+    global _POOL_LOCK
+    _POOL_LOCK = threading.Lock()
+    for _cli_ref, arena in list(_SHARED_ARENAS.values()):
+        arena.closed = True
+        arena._raw = arena.slab = arena.dev_buf = None
+        arena.size = 0
+    _SHARED_ARENAS.clear()
+    _CLIENT_CACHE.clear()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_runtime_after_fork)
 
 atexit.register(shutdown_xds_runtime)

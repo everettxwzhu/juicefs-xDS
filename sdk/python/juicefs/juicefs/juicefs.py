@@ -164,6 +164,26 @@ _QUARANTINED_LOCK = threading.Lock()
 # Retains backing tensor/array owners for device buffer registrations whose native unregister
 # failed (e.g. uncompleted DMA) so GC/allocators cannot recycle memory while DMA may still run.
 _QUARANTINED_OWNERS = {}
+# PID that loaded libjfs (Go runtime + xDS SHM threads are not fork-safe once initialized).
+_LIBJFS_LOADED_PID = None
+
+
+def _reset_jfs_after_fork():
+    global _QUARANTINED_LOCK
+    _QUARANTINED_LOCK = threading.Lock()
+    _QUARANTINED_OWNERS.clear()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_jfs_after_fork)
+
+
+def _check_not_forked(owner_pid):
+    if owner_pid is not None and owner_pid != os.getpid():
+        raise RuntimeError(
+            "JuiceFS libjfs/xDS cannot be used across os.fork() after initialization in the parent "
+            "process; use the 'spawn' start method or initialize JuiceFS inside the child process."
+        )
 
 
 def _quarantine_owner(handle, owner):
@@ -192,6 +212,7 @@ class DeviceBuffer(object):
     def __init__(self, client, handle, ptr, size, owner=None):
         self._client = client
         self._owner = owner
+        self._pid = getattr(client, '_pid', None)
         self.handle = int(handle)
         self.ptr = int(ptr)
         self.size = int(size)
@@ -211,6 +232,11 @@ class DeviceBuffer(object):
     def close(self):
         """Unregister this device buffer from xDS. Propagates OSError on failure so caller can retry."""
         if self.closed:
+            return
+        if self._pid is not None and self._pid != os.getpid():
+            # Forked child must never issue control RPCs on the parent's xDS session.
+            self.closed = True
+            self._owner = None
             return
         if self._client is not None and getattr(self._client, 'h', 0):
             self._client.lib.jfs_unregister_device_buffer(
@@ -249,6 +275,8 @@ def unpack(fmt, buf):
 
 class JuiceFSLib(object):
     def __init__(self):
+        global _LIBJFS_LOADED_PID
+        _check_not_forked(_LIBJFS_LOADED_PID)
         if sys.platform == "win32":
             _ext = "dll"
         elif sys.platform == "darwin":
@@ -256,6 +284,7 @@ class JuiceFSLib(object):
         else:
             _ext = "so"
         self.lib = cdll.LoadLibrary(os.path.join(os.path.dirname(__file__), f"libjfs.{_ext}"))
+        _LIBJFS_LOADED_PID = os.getpid()
 
     def __getattr__(self, n):
         fn = getattr(self.lib, n)
@@ -346,6 +375,7 @@ class Client(object):
         kwargs["rootGroup"] = ''.join(grp.getgrgid(gid).gr_name for gid in supergids)
         jsonConf = json.dumps(kwargs, sort_keys=True)
         self.h = self.lib.jfs_init(0, 0, name.encode(), jsonConf.encode(), user.pw_name.encode(), ','.join(groups).encode(), superuser.pw_name.encode(), b'')
+        self._pid = os.getpid()
         self._dev_bufs = weakref.WeakSet()
 
     def __enter__(self):
@@ -369,6 +399,10 @@ class Client(object):
                        flush and keep the filesystem cached for reuse.
         """
         if hasattr(self, 'h') and self.h:
+            if getattr(self, '_pid', None) not in (None, os.getpid()):
+                # Never touch parent Go runtime / xDS control socket from a forked child.
+                self.h = 0
+                return
             unreg_err = None
             for buf in list(getattr(self, '_dev_bufs', ())):
                 if not buf.closed:
@@ -720,6 +754,7 @@ class Client(object):
         until unregister succeeds. Callers must ensure no conflicting device kernels access the
         registered region while device reads are executing.
         """
+        _check_not_forked(getattr(self, '_pid', None))
         ptr, nbytes = _extract_device_memory(dev_mem, size)
         handle = self.lib.jfs_register_device_buffer(c_int64(_tid()), c_int64(self.h), c_uint64(ptr), c_uint64(nbytes))
         owner = None if isinstance(dev_mem, int) else dev_mem
@@ -746,6 +781,7 @@ class Client(object):
         Callers must ensure no conflicting accelerator kernels access the destination ranges
         before submission and consume the destination only after this call returns.
         """
+        _check_not_forked(getattr(self, '_pid', None))
         req_list = reqs if isinstance(reqs, (list, tuple)) else list(reqs)
         n = len(req_list)
         if n == 0:
