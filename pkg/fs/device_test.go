@@ -46,6 +46,7 @@ type fakeDeviceChunkStore struct {
 	batchCalls  atomic.Int64
 	closed      atomic.Bool
 	injectErr   error
+	faultErr    error
 }
 
 func newFakeDeviceChunkStore(base chunk.ChunkStore) *fakeDeviceChunkStore {
@@ -70,6 +71,12 @@ func (s *fakeDeviceChunkStore) allocVRAM(size int) ([]byte, uintptr) {
 
 func (s *fakeDeviceChunkStore) DeviceIOUnit() uint64 {
 	return 4096
+}
+
+func (s *fakeDeviceChunkStore) DeviceFault() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.faultErr
 }
 
 func (s *fakeDeviceChunkStore) RegisterDeviceBuffer(devPtr uintptr, size uint64) (*chunk.DeviceBuffer, error) {
@@ -680,5 +687,16 @@ func TestDeviceReadStaleSliceInvalidatesAndRetries(t *testing.T) {
 	}
 	if got := devStore.batchCalls.Load() - beforeCalls; got != 1 {
 		t.Fatalf("non-retryable DMA error must not retry, got %d attempts", got)
+	}
+
+	// 4. DeviceFault reports underlying poisoned xDS session state.
+	if err := jfs.DeviceFault(); err != nil {
+		t.Fatalf("expected nil DeviceFault on healthy store, got %v", err)
+	}
+	devStore.mu.Lock()
+	devStore.faultErr = syscall.ETIMEDOUT
+	devStore.mu.Unlock()
+	if err := jfs.DeviceFault(); err != syscall.ETIMEDOUT {
+		t.Fatalf("expected ETIMEDOUT from DeviceFault, got %v", err)
 	}
 }

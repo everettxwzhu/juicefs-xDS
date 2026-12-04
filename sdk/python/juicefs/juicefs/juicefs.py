@@ -685,6 +685,19 @@ class Client(object):
         self._device_io_unit = unit
         return unit
 
+    def device_healthy(self):
+        """Return False if the handle is closed or the underlying xDS session has faulted."""
+        if not getattr(self, 'h', 0):
+            return False
+        fn = getattr(self.lib, 'jfs_device_fault', None)
+        if fn is None:
+            return True
+        try:
+            fn(c_int64(_tid()), c_int64(self.h))
+            return True
+        except OSError:
+            return False
+
     def aligned_device_size(self, nbytes):
         """Return the minimum backing allocation/registration size for an xDS device buffer."""
         n = int(nbytes)

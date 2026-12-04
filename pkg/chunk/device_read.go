@@ -42,6 +42,13 @@ func (store *cachedStore) DeviceIOUnit() uint64 {
 	return 0
 }
 
+func (store *cachedStore) DeviceFault() error {
+	if xc := store.xdsCache(); xc != nil {
+		return xc.client.Faulted()
+	}
+	return nil
+}
+
 func (store *cachedStore) RegisterDeviceBuffer(devPtr uintptr, size uint64) (*DeviceBuffer, error) {
 	xc := store.xdsCache()
 	if xc == nil {
@@ -336,7 +343,7 @@ func (store *cachedStore) execAlignedTasks(ctx context.Context, xc *xdsCache, ta
 	// zero string allocations, and only 2 mutex acquisitions total (pinBatch + unpinAll).
 	if len(misses) == 0 {
 		hitMask.rlock()
-		err := xc.client.ExecOps(hitOps, store.conf.GetTimeout)
+		err := xc.client.ExecOps(hitOps, xc.ioTimeout)
 		hitMask.runlock()
 		if err != nil {
 			return err
@@ -353,7 +360,7 @@ func (store *cachedStore) execAlignedTasks(ctx context.Context, xc *xdsCache, ta
 		hitPinned := pinned
 		pinned = nil
 		hitMask.rlock()
-		ioErr := xc.client.ExecOps(hitOps, store.conf.GetTimeout)
+		ioErr := xc.client.ExecOps(hitOps, xc.ioTimeout)
 		hitMask.runlock()
 		if !xc.client.HasUncompletedDMA() {
 			xc.unpinAll(hitPinned)
@@ -489,7 +496,7 @@ func (store *cachedStore) execMissGroups(ctx context.Context, xc *xdsCache, grou
 					ops = appendCoalescedReadOp(ops, xc.slotSize, e.blobHandle, e.blobOff+t.blockOff, t.length, t.dstRef, t.dstOff)
 				}
 				dstMask.rlock()
-				ioErr := xc.client.ExecOps(ops, store.conf.GetTimeout)
+				ioErr := xc.client.ExecOps(ops, xc.ioTimeout)
 				dstMask.runlock()
 				if !xc.client.HasUncompletedDMA() {
 					xc.unpin(e)
@@ -545,7 +552,7 @@ func (store *cachedStore) execMissGroups(ctx context.Context, xc *xdsCache, grou
 		}
 	}
 	dstMask.rlock()
-	ioErr := xc.client.ExecOps(readOps, store.conf.GetTimeout)
+	ioErr := xc.client.ExecOps(readOps, xc.ioTimeout)
 	dstMask.runlock()
 	if !xc.client.HasUncompletedDMA() {
 		xc.unpinAll(entries)

@@ -111,6 +111,15 @@ func (fs *FileSystem) DeviceIOUnit() uint64 {
 	return 0
 }
 
+// DeviceFault returns the fatal xDS session error if the underlying device store has
+// entered a poisoned fault state (e.g. uncompleted DMA timeout), or nil if healthy.
+func (fs *FileSystem) DeviceFault() error {
+	if ds := fs.deviceStore(); ds != nil {
+		return ds.DeviceFault()
+	}
+	return nil
+}
+
 // RegisterDeviceBuffer pins caller-owned accelerator memory via xDS for zero-copy P2P DMA reads.
 // Hardware backend selection is negotiated transparently by xDS.
 func (fs *FileSystem) RegisterDeviceBuffer(devPtr uintptr, size uint64) (*chunk.DeviceBuffer, syscall.Errno) {

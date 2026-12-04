@@ -231,10 +231,9 @@ func newXDSCacheWithTransport(client xdsTransport, config *Config) (*xdsCache, e
 		waveBudget = dataSlots / 2
 	}
 
-	timeout := config.GetTimeout
-	if timeout <= 0 {
-		timeout = defaultXDSIOUTimeout
-	}
+	// Decouple bulk NVMe/VRAM DMA timeout from single-object GetTimeout (default 5s in SDKs)
+	// so large arena batch transfers do not prematurely poison the xDS session.
+	timeout := max(config.GetTimeout, defaultXDSIOUTimeout)
 	poolCap := defaultXDSCPUPoolCap
 	if config.MaxDownload > 0 {
 		poolCap = min(config.MaxDownload, maxXDSCPUPoolCap)

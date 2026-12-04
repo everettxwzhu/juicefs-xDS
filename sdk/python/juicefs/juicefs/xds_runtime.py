@@ -345,6 +345,13 @@ def resolve_xds_rank_world(xds_rank=None, xds_world_size=None) -> tuple:
     return rank, world
 
 
+def _client_is_healthy(cli) -> bool:
+    if cli is None or not getattr(cli, "h", 1):
+        return False
+    check = getattr(cli, "device_healthy", None)
+    return True if check is None else bool(check())
+
+
 def get_or_create_client(
     *, name: str, meta: str, xds_service: str, xds_cache_size=None, xds_queue_depth=None,
     xds_rank=None, xds_world_size=None, client_factory=None,
@@ -353,9 +360,25 @@ def get_or_create_client(
     q_depth = int(xds_queue_depth if xds_queue_depth is not None else os.environ.get("JUICEFS_XDS_QUEUE_DEPTH", "64"))
     rank, world_size = resolve_xds_rank_world(xds_rank, xds_world_size)
     key = (str(name), str(meta), str(xds_service), cache_sz, q_depth, rank, world_size)
+    stale_cli = None
     with _POOL_LOCK:
         existing = _CLIENT_CACHE.get(key)
-        if existing is not None and getattr(existing, "h", 1):
+        if _client_is_healthy(existing):
+            return existing
+        if existing is not None:
+            _CLIENT_CACHE.pop(key, None)
+            stale_cli = existing
+    # Release arenas and terminate a faulted client outside _POOL_LOCK before reconnecting
+    # so the old session vacates its xds_service rank slot.
+    if stale_cli is not None:
+        release_shared_arenas(stale_cli)
+        try:
+            stale_cli.close(terminate=True)
+        except Exception:
+            pass
+    with _POOL_LOCK:
+        existing = _CLIENT_CACHE.get(key)
+        if _client_is_healthy(existing):
             return existing
         if client_factory is None:
             from .juicefs import Client
@@ -446,7 +469,7 @@ def shutdown_xds_runtime() -> None:
         _CLIENT_CACHE.clear()
     for cli in clients:
         try:
-            cli.close(terminate=False)
+            cli.close(terminate=True)
         except Exception:
             pass
 

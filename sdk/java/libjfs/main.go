@@ -444,11 +444,43 @@ func cleanConf(conf javaConf) javaConf {
 	return conf
 }
 
+func hasActiveHandlerForFS(target *fs.FileSystem) bool {
+	for _, hw := range handlers {
+		if hw.FileSystem == target {
+			return true
+		}
+	}
+	return false
+}
+
 func getOrCreate(name, user, groups, superuser, supergroup string, conf javaConf, f func() *fs.FileSystem) int64 {
+	var staleFS []*fs.FileSystem
+	defer func() {
+		for _, old := range staleFS {
+			_ = old.Close()
+		}
+	}()
+
 	fslock.Lock()
 	defer fslock.Unlock()
 	key := fsKey{name: name, conf: cleanConf(conf)}
 	ws := activefs[key]
+	if len(ws) > 0 && ws[0].DeviceFault() != nil {
+		// Evict faulted cached sessions so new clients reconnect cleanly instead of
+		// reusing a poisoned xDS transport; close idle instances after releasing fslock.
+		seen := make(map[*fs.FileSystem]bool, len(ws))
+		for _, old := range ws {
+			if seen[old.FileSystem] {
+				continue
+			}
+			seen[old.FileSystem] = true
+			if !hasActiveHandlerForFS(old.FileSystem) {
+				staleFS = append(staleFS, old.FileSystem)
+			}
+		}
+		delete(activefs, key)
+		ws = nil
+	}
 	var jfs *fs.FileSystem
 	var m *mapping
 	if len(ws) > 0 {
@@ -1070,25 +1102,40 @@ func jfs_term(pid int64, h int64, terminate C.int) int32 {
 		return errno(firstUnregErr)
 	}
 
+	var closeFS *fs.FileSystem
+	defer func() {
+		if closeFS != nil {
+			_ = closeFS.Close()
+		}
+	}()
+
 	fslock.Lock()
 	defer fslock.Unlock()
 	delete(handlers, h)
+	foundInActive := false
 	for k, ws := range activefs {
 		for i := range ws {
 			if ws[i] == w {
+				foundInActive = true
 				if len(ws) > 1 {
 					ws[i] = ws[len(ws)-1]
 					activefs[k] = ws[:len(ws)-1]
 				} else {
 					_ = w.Flush()
-					if terminate != 0 {
-						w.Close()
+					// Never retain a faulted xDS FileSystem in activefs even when terminate==0.
+					if terminate != 0 || w.DeviceFault() != nil {
+						closeFS = w.FileSystem
 						delete(activefs, k)
 					}
 					// Otherwise, don't close the filesystem, so it can be re-used later
 				}
+				break
 			}
 		}
+	}
+	if !foundInActive && !hasActiveHandlerForFS(w.FileSystem) {
+		_ = w.Flush()
+		closeFS = w.FileSystem
 	}
 	for _, bridge := range bridges {
 		if err := bridge.Push(); err != nil {
@@ -2073,6 +2120,18 @@ func jfs_device_io_unit(_ int64, h int64) int64 {
 		return int64(ENOTSUP)
 	}
 	return int64(unit)
+}
+
+//export jfs_device_fault
+func jfs_device_fault(_ int64, h int64) int32 {
+	w := F(h)
+	if w == nil {
+		return EINVAL
+	}
+	if err := w.DeviceFault(); err != nil {
+		return errno(err)
+	}
+	return 0
 }
 
 //export jfs_register_device_buffer

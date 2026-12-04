@@ -2319,3 +2319,22 @@ func TestXDSCacheCloseDoesNotHangWhenAllocCPUBufferStalls(t *testing.T) {
 		t.Fatal("store.Close() hung in cpuWG.Wait() while AllocCPUBuffer was stalled; client.Close() never called")
 	}
 }
+
+func TestXDSBulkDMATimeoutDecoupledAndDeviceFaultExposed(t *testing.T) {
+	const blockSize = 64 << 10
+	// Default SDK GetTimeout is 5s; bulk xDS DMA timeout must remain >= defaultXDSIOUTimeout (30s).
+	store, tr := newTestXDSCachedStore(t, "none", blockSize, 512<<10, 2)
+	if store.xds.ioTimeout < defaultXDSIOUTimeout {
+		t.Fatalf("expected xDS ioTimeout >= %v when GetTimeout=%v, got %v",
+			defaultXDSIOUTimeout, store.conf.GetTimeout, store.xds.ioTimeout)
+	}
+	if err := store.DeviceFault(); err != nil {
+		t.Fatalf("expected healthy store DeviceFault() == nil, got %v", err)
+	}
+	tr.mu.Lock()
+	tr.faultErr = xdsclient.ErrTimeout
+	tr.mu.Unlock()
+	if !errors.Is(store.DeviceFault(), xdsclient.ErrTimeout) {
+		t.Fatalf("expected DeviceFault() to wrap ErrTimeout, got %v", store.DeviceFault())
+	}
+}

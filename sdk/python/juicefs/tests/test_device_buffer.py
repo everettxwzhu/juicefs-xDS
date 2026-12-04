@@ -880,6 +880,56 @@ class TestDeviceBufferSDK(unittest.TestCase):
         finally:
             xrt.shutdown_xds_runtime()
 
+    def test_faulted_client_evicted_and_reconnected_in_runtime(self):
+        from juicefs import xds_runtime as xrt
+
+        class FaultLib(FakeLib):
+            def __init__(self):
+                super().__init__()
+                self.faulted = False
+
+            def jfs_device_fault(self, tid, h):
+                if self.faulted:
+                    raise OSError(110, "Connection timed out")
+                return 0
+
+        flib = FaultLib()
+        fcli = FakeClient(flib, 808)
+        self.assertTrue(fcli.device_healthy())
+        flib.faulted = True
+        self.assertFalse(fcli.device_healthy())
+
+        created = []
+        closed_terms = []
+
+        class _PoolClient:
+            def __init__(self, **kw):
+                self.h = len(created) + 1
+                self.healthy = True
+                self.kw = kw
+                created.append(self)
+
+            def device_healthy(self):
+                return self.healthy and self.h != 0
+
+            def close(self, terminate=False):
+                closed_terms.append((self.h, terminate))
+                self.h = 0
+
+        try:
+            c1 = xrt.get_or_create_client(name="v", meta="m", xds_service="svc", client_factory=_PoolClient)
+            self.assertIs(xrt.get_or_create_client(name="v", meta="m", xds_service="svc", client_factory=_PoolClient), c1)
+
+            # Once faulted, get_or_create_client must terminate and replace the stale client.
+            c1.healthy = False
+            c2 = xrt.get_or_create_client(name="v", meta="m", xds_service="svc", client_factory=_PoolClient)
+            self.assertIsNot(c2, c1)
+            self.assertIn((1, True), closed_terms)
+            self.assertEqual(len(created), 2)
+        finally:
+            xrt.shutdown_xds_runtime()
+            self.assertIn((2, True), closed_terms)
+
 
 if __name__ == "__main__":
     unittest.main()
