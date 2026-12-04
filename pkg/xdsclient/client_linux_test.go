@@ -863,3 +863,43 @@ func TestConnectTimeoutOnSilentHello(t *testing.T) {
 		t.Fatalf("Connect timeout duration out of bounds: elapsed=%v (want ~60ms)", elapsed)
 	}
 }
+
+func TestControlDisconnectPoisonsSessionImmediately(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		direct bool
+		err    error
+	}{
+		{"queued_ctrl_econnreset", false, fmt.Errorf("xds get_blob: %w", syscall.ECONNRESET)},
+		{"direct_ctrl_epipe", true, fmt.Errorf("xds register_gpu_buffer: %w", syscall.EPIPE)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cli := newTestDispatcherClient(4, func(ops []testPumpOp, _ []testPumpResult, _ uint32) int {
+				return 0
+			})
+			defer cli.Close()
+
+			var got error
+			if tc.direct {
+				got = cli.execDirectCallForTest(func() error { return tc.err })
+			} else {
+				got = cli.execControlForTest(func() error { return tc.err })
+			}
+			if !errors.Is(got, tc.err) {
+				t.Fatalf("expected %v, got %v", tc.err, got)
+			}
+			select {
+			case <-cli.FaultCh():
+			default:
+				t.Fatal("expected FaultCh to be closed immediately after control disconnect")
+			}
+			if !errors.Is(cli.Faulted(), tc.err) {
+				t.Fatalf("expected Faulted()=%v, got %v", tc.err, cli.Faulted())
+			}
+			// Subsequent ExecOps must fail fast with the recorded disconnect error.
+			if err := cli.ExecOps([]IOOp{{Kind: OpRead, Size: 4096}}, time.Second); !errors.Is(err, tc.err) {
+				t.Fatalf("expected post-disconnect ExecOps to fail with %v, got %v", tc.err, err)
+			}
+		})
+	}
+}

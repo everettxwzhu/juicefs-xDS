@@ -545,7 +545,9 @@ func (c *Client) RegisterDeviceBuffer(devPtr uintptr, size uint64) (uint64, erro
 	var ref C.uint64_t
 	rc := C.jfs_xds_register_device_buffer(raw, C.uint64_t(devPtr), C.uint64_t(size), &ref)
 	if rc != 0 {
-		return 0, xdsErr("register_gpu_buffer", int(rc))
+		err = xdsErr("register_gpu_buffer", int(rc))
+		c.faultIfControlDisconnected(err)
+		return 0, err
 	}
 	return uint64(ref), nil
 }
@@ -583,7 +585,9 @@ func (c *Client) AllocCPUBuffer(size uint64) (*CPUBuffer, error) {
 	var addr unsafe.Pointer
 	var ref C.uint64_t
 	if rc := C.xds_client_alloc_buffer(raw, C.uint64_t(size), &addr, &ref); rc != 0 {
-		return nil, xdsErr("alloc_buffer", int(rc))
+		err = xdsErr("alloc_buffer", int(rc))
+		c.faultIfControlDisconnected(err)
+		return nil, err
 	}
 	return &CPUBuffer{
 		Ref:  uint64(ref),
@@ -728,6 +732,22 @@ func (c *Client) setFault(err error) {
 			close(c.faultCh)
 		}
 	})
+}
+
+// isSessionFatalControlErr reports control-socket errors indicating xds_service closed the
+// session (e.g. daemon restart/crash), after which this client can no longer be reused.
+func isSessionFatalControlErr(err error) bool {
+	return errors.Is(err, syscall.ECONNRESET) ||
+		errors.Is(err, syscall.EPIPE) ||
+		errors.Is(err, syscall.ECONNABORTED) ||
+		errors.Is(err, syscall.ESHUTDOWN)
+}
+
+func (c *Client) faultIfControlDisconnected(err error) {
+	if isSessionFatalControlErr(err) {
+		c.setFault(err)
+		c.signalWake()
+	}
 }
 
 // runLoop exclusively owns the data-plane SHM ring of c.raw on a pinned OS thread.
@@ -984,6 +1004,9 @@ func (c *Client) runLoop() {
 					select {
 					case err := <-ctrlDone:
 						timer.Stop()
+						if isSessionFatalControlErr(err) {
+							enterFault(err)
+						}
 						ctrl.done <- err
 						done = true
 					case <-c.notifyCh:
@@ -1313,7 +1336,9 @@ func (c *Client) execDirectCallForTest(fn func() error) error {
 		return err
 	}
 	defer c.endDirectCall()
-	return fn()
+	err := fn()
+	c.faultIfControlDisconnected(err)
+	return err
 }
 
 func (c *Client) setTestCloseHook(timeout time.Duration, fn func()) {

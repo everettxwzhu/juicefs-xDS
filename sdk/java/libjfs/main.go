@@ -129,33 +129,37 @@ const (
 )
 
 const (
-	EPERM     = -0x01
-	ENOENT    = -0x02
-	EINTR     = -0x04
-	EIO       = -0x05
-	EBADF     = -0x09
-	EACCES    = -0x0d
-	EBUSY     = -0x10
-	EEXIST    = -0x11
-	ENOTDIR   = -0x14
-	EISDIR    = -0x15
-	EINVAL    = -0x16
-	ENOSPC    = -0x1c
-	EDQUOT    = -0x45
-	EROFS     = -0x1e
-	ENOTEMPTY = -0x27
-	ENODATA   = -0x3d
-	ENOTSUP   = -0x5f
-	ETIMEDOUT = -0x6e
-	ELOOP     = -0x28
+	EPERM        = -0x01
+	ENOENT       = -0x02
+	EINTR        = -0x04
+	EIO          = -0x05
+	EBADF        = -0x09
+	EACCES       = -0x0d
+	EBUSY        = -0x10
+	EEXIST       = -0x11
+	ENOTDIR      = -0x14
+	EISDIR       = -0x15
+	EINVAL       = -0x16
+	ENOSPC       = -0x1c
+	EPIPE        = -0x20
+	EDQUOT       = -0x45
+	EROFS        = -0x1e
+	ENOTEMPTY    = -0x27
+	ENODATA      = -0x3d
+	ENOTSUP      = -0x5f
+	ECONNABORTED = -0x67
+	ECONNRESET   = -0x68
+	ESHUTDOWN    = -0x6c
+	ETIMEDOUT    = -0x6e
+	ELOOP        = -0x28
 )
 
 func errno(err error) int32 {
 	if err == nil {
 		return 0
 	}
-	eno, ok := err.(syscall.Errno)
-	if !ok {
+	var eno syscall.Errno
+	if !errors.As(err, &eno) {
 		return EIO
 	}
 	if eno == 0 {
@@ -187,6 +191,8 @@ func errno(err error) int32 {
 		return EINVAL
 	case syscall.ENOSPC:
 		return ENOSPC
+	case syscall.EPIPE:
+		return EPIPE
 	case syscall.EDQUOT:
 		return EDQUOT
 	case syscall.EROFS:
@@ -197,6 +203,12 @@ func errno(err error) int32 {
 		return ENODATA
 	case syscall.ENOTSUP:
 		return ENOTSUP
+	case syscall.ECONNABORTED:
+		return ECONNABORTED
+	case syscall.ECONNRESET:
+		return ECONNRESET
+	case syscall.ESHUTDOWN:
+		return ESHUTDOWN
 	case syscall.ETIMEDOUT:
 		return ETIMEDOUT
 	case syscall.ELOOP:
