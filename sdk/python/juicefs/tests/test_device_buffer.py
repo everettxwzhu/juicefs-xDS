@@ -834,6 +834,52 @@ class TestDeviceBufferSDK(unittest.TestCase):
         self.assertEqual((reader.last_stats["xds_items"], reader.last_stats["fallback_items"]), (2, 1))
         self.assertEqual(len(cli.batch_calls), 1)
 
+    def test_xds_runtime_rank_and_world_size_propagation(self):
+        from unittest import mock
+        from juicefs import xds_runtime as xrt
+
+        created = []
+
+        class _StubClient:
+            def __init__(self, **kw):
+                self.h = len(created) + 1
+                self.kw = kw
+                created.append(kw)
+
+            def close(self, terminate=False):
+                self.h = 0
+
+        try:
+            with mock.patch.dict(os.environ, {}, clear=True):
+                self.assertEqual(xrt.resolve_xds_rank_world(), (0, 1))
+
+            with mock.patch.dict(os.environ, {"LOCAL_RANK": "2", "LOCAL_WORLD_SIZE": "4"}, clear=True):
+                self.assertEqual(xrt.resolve_xds_rank_world(), (2, 4))
+                c_env = xrt.get_or_create_client(name="v", meta="m", xds_service="svc", client_factory=_StubClient)
+                self.assertEqual((c_env.kw["xds_rank"], c_env.kw["xds_world_size"]), (2, 4))
+
+            with mock.patch.dict(
+                os.environ,
+                {"LOCAL_RANK": "2", "LOCAL_WORLD_SIZE": "4", "JUICEFS_XDS_RANK": "0", "JUICEFS_XDS_WORLD_SIZE": "8"},
+                clear=True,
+            ):
+                self.assertEqual(xrt.resolve_xds_rank_world(), (0, 8))
+                self.assertEqual(xrt.resolve_xds_rank_world(xds_rank=3, xds_world_size=4), (3, 4))
+
+            # Distinct ranks must not alias in _CLIENT_CACHE; invalid rank/world must raise.
+            c0 = xrt.get_or_create_client(name="v", meta="m", xds_service="svc", xds_rank=0, xds_world_size=2, client_factory=_StubClient)
+            c1 = xrt.get_or_create_client(name="v", meta="m", xds_service="svc", xds_rank=1, xds_world_size=2, client_factory=_StubClient)
+            self.assertIsNot(c0, c1)
+            self.assertEqual((c0.kw["xds_rank"], c1.kw["xds_rank"]), (0, 1))
+            with self.assertRaises(ValueError):
+                xrt.resolve_xds_rank_world(xds_rank=2, xds_world_size=2)
+            with self.assertRaises(ValueError):
+                xrt.resolve_xds_rank_world(xds_rank=-1, xds_world_size=2)
+            with self.assertRaises(ValueError):
+                xrt.resolve_xds_rank_world(xds_rank=0, xds_world_size=0)
+        finally:
+            xrt.shutdown_xds_runtime()
+
 
 if __name__ == "__main__":
     unittest.main()

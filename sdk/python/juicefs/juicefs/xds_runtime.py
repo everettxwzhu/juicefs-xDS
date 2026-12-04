@@ -327,10 +327,32 @@ _CLIENT_CACHE: dict = {}
 _SHARED_ARENAS: dict = {}
 
 
-def get_or_create_client(*, name: str, meta: str, xds_service: str, xds_cache_size=None, xds_queue_depth=None, client_factory=None):
+def resolve_xds_rank_world(xds_rank=None, xds_world_size=None) -> tuple:
+    """Resolve node-local ``(rank, world_size)`` for ``xds_service`` queue ownership."""
+    rank_raw = xds_rank if xds_rank is not None else (
+        os.environ.get("JUICEFS_XDS_RANK") or os.environ.get("LOCAL_RANK")
+    )
+    world_raw = xds_world_size if xds_world_size is not None else (
+        os.environ.get("JUICEFS_XDS_WORLD_SIZE") or os.environ.get("LOCAL_WORLD_SIZE")
+    )
+    rank = int(rank_raw) if rank_raw is not None and str(rank_raw) != "" else 0
+    world = int(world_raw) if world_raw is not None and str(world_raw) != "" else 1
+    if rank < 0 or world < 1 or rank >= world:
+        raise ValueError(
+            f"invalid xDS rank/world_size ({rank}/{world}); "
+            "require 0 <= rank < world_size (set JUICEFS_XDS_RANK/JUICEFS_XDS_WORLD_SIZE or LOCAL_RANK/LOCAL_WORLD_SIZE)"
+        )
+    return rank, world
+
+
+def get_or_create_client(
+    *, name: str, meta: str, xds_service: str, xds_cache_size=None, xds_queue_depth=None,
+    xds_rank=None, xds_world_size=None, client_factory=None,
+):
     cache_sz = str(xds_cache_size if xds_cache_size is not None else os.environ.get("JUICEFS_XDS_CACHE_SIZE", "0"))
     q_depth = int(xds_queue_depth if xds_queue_depth is not None else os.environ.get("JUICEFS_XDS_QUEUE_DEPTH", "64"))
-    key = (str(name), str(meta), str(xds_service), cache_sz, q_depth)
+    rank, world_size = resolve_xds_rank_world(xds_rank, xds_world_size)
+    key = (str(name), str(meta), str(xds_service), cache_sz, q_depth, rank, world_size)
     with _POOL_LOCK:
         existing = _CLIENT_CACHE.get(key)
         if existing is not None and getattr(existing, "h", 1):
@@ -340,8 +362,8 @@ def get_or_create_client(*, name: str, meta: str, xds_service: str, xds_cache_si
             client_factory = Client
         cli = client_factory(
             name=name, meta=meta, xds_service=xds_service,
-            xds_cache_size=cache_sz, xds_queue_depth=q_depth,
-            cache_size="0", open_cache="300s", no_usage_report=True,
+            xds_cache_size=cache_sz, xds_rank=rank, xds_world_size=world_size,
+            xds_queue_depth=q_depth, cache_size="0", open_cache="300s", no_usage_report=True,
         )
         _CLIENT_CACHE[key] = cli
         return cli
@@ -349,8 +371,8 @@ def get_or_create_client(*, name: str, meta: str, xds_service: str, xds_cache_si
 
 def resolve_client_and_path(
     path, *, client=None, mount_point=None, meta=None, volume=None, subdir=None,
-    xds_service=None, xds_cache_size=None, xds_queue_depth=None, strict: bool = False,
-    proc_mounts_path: str = "/proc/mounts", client_factory=None,
+    xds_service=None, xds_cache_size=None, xds_queue_depth=None, xds_rank=None, xds_world_size=None,
+    strict: bool = False, proc_mounts_path: str = "/proc/mounts", client_factory=None,
 ):
     resolved = resolve_jfs_path(path, mount_point=mount_point, volume=volume, subdir=subdir, proc_mounts_path=proc_mounts_path)
     if resolved is None:
@@ -373,6 +395,7 @@ def resolve_client_and_path(
     cli = get_or_create_client(
         name=use_vol, meta=use_meta, xds_service=use_svc,
         xds_cache_size=xds_cache_size, xds_queue_depth=xds_queue_depth,
+        xds_rank=xds_rank, xds_world_size=xds_world_size,
         client_factory=client_factory,
     )
     return cli, jfs_path

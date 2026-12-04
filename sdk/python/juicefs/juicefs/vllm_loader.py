@@ -141,6 +141,19 @@ def register_vllm_plugin() -> None:
 
             cfg = self._extra_cfg
             slab_mb = cfg.get("slab_size_mb") or cfg.get("arena_size_mb")
+            xds_rank = cfg.get("xds_rank")
+            xds_world = cfg.get("xds_world_size")
+            # vLLM multiproc workers may omit LOCAL_RANK/LOCAL_WORLD_SIZE env vars;
+            # fall back to vLLM's world group when neither extra config nor env specifies them.
+            if xds_rank is None and not (os.environ.get("JUICEFS_XDS_RANK") or os.environ.get("LOCAL_RANK")):
+                try:
+                    from vllm.distributed.parallel_state import get_world_group
+                    wg = get_world_group()
+                    xds_rank = wg.local_rank
+                    if xds_world is None and not (os.environ.get("JUICEFS_XDS_WORLD_SIZE") or os.environ.get("LOCAL_WORLD_SIZE")):
+                        xds_world = wg.world_size
+                except Exception:
+                    pass
             stats: dict = {}
 
             def _gen():
@@ -157,6 +170,8 @@ def register_vllm_plugin() -> None:
                     xds_service=cfg.get("xds_service"),
                     xds_cache_size=cfg.get("xds_cache_size"),
                     xds_queue_depth=cfg.get("xds_queue_depth"),
+                    xds_rank=xds_rank,
+                    xds_world_size=xds_world,
                     stats=stats,
                 ):
                     yield source.prefix + name, tensor
