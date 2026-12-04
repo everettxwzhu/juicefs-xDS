@@ -1008,6 +1008,7 @@ class TestDeviceBufferSDK(unittest.TestCase):
         cli = FakeClient(lib, 909)
         cli._pid = os.getpid()
         buf = cli.register_device_buffer(0x100000, 4096)
+        fobj = jfs.File(lib, 11, "/fork.bin", "rb", jfs.MODE_READ, 4096, 0, client=cli)
 
         with xrt._POOL_LOCK:
             xrt._CLIENT_CACHE[("fork_test",)] = cli
@@ -1026,6 +1027,8 @@ class TestDeviceBufferSDK(unittest.TestCase):
                     for fn in (
                         lambda: cli.register_device_buffer(0x200000, 4096),
                         lambda: cli.pread_device_batch([(1, 0, buf, 0, 4096)]),
+                        lambda: fobj.pread_device(buf, length=4096),
+                        lambda: fobj.read_device(buf, length=4096),
                         lambda: jfs.JuiceFSLib(),
                     ):
                         try:

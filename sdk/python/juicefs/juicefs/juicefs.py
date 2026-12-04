@@ -1049,6 +1049,7 @@ class _File(object):
 
         Callers must ensure no conflicting device kernels access the target range while reading.
         """
+        _check_not_forked(getattr(self._client, '_pid', None))
         self._check_closed()
         if not self.readable():
             raise io.UnsupportedOperation('not readable')
