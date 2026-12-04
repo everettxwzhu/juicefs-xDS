@@ -1041,6 +1041,64 @@ class TestDeviceBufferSDK(unittest.TestCase):
             jfs._LIBJFS_LOADED_PID = old_loaded_pid
             xrt._CLIENT_CACHE.pop(("fork_test",), None)
 
+    def test_resolve_and_sync_device_backend_agnostic(self):
+        from juicefs import xds_runtime as xrt
+
+        class _Dev:
+            def __init__(self, spec, idx=None):
+                if isinstance(spec, _Dev):
+                    self.type, self.index = spec.type, spec.index if idx is None else idx
+                else:
+                    p = str(spec).split(":")
+                    self.type, self.index = p[0], int(p[1]) if len(p) > 1 else idx
+
+            def __str__(self):
+                return f"{self.type}:{self.index}" if self.index is not None else self.type
+
+        # 1) PyTorch torch.accelerator path works for arbitrary non-CUDA accelerator types.
+        sync_log = []
+
+        class _AccelTorch:
+            class accelerator:
+                @staticmethod
+                def is_available(): return True
+                @staticmethod
+                def current_accelerator(): return _Dev("xpu")
+                @staticmethod
+                def current_device_index(): return 3
+                @staticmethod
+                def synchronize(dev=None): sync_log.append(str(dev))
+
+            @staticmethod
+            def device(spec, idx=None): return _Dev(spec, idx)
+
+        self.assertEqual(str(xrt.resolve_torch_device(_AccelTorch, None)), "xpu:3")
+        self.assertEqual(str(xrt.resolve_torch_device(_AccelTorch, 1)), "xpu:1")
+        self.assertEqual(str(xrt.resolve_torch_device(_AccelTorch, "xpu")), "xpu:3")
+        xrt.sync_device(_AccelTorch, xrt.resolve_torch_device(_AccelTorch, None))
+        self.assertEqual(sync_log, ["xpu:3"])
+
+        # 2) Fallback path discovers arbitrary backend modules (e.g. npu) without hardcoding vendor names.
+        fallback_sync = []
+
+        class _NpuTorch:
+            class npu:
+                @staticmethod
+                def is_available(): return True
+                @staticmethod
+                def current_device(): return 2
+                @staticmethod
+                def synchronize(dev=None): fallback_sync.append(str(dev))
+
+            @staticmethod
+            def device(spec, idx=None): return _Dev(spec, idx)
+
+        self.assertEqual(str(xrt.resolve_torch_device(_NpuTorch, None)), "npu:2")
+        self.assertEqual(str(xrt.resolve_torch_device(_NpuTorch, 0)), "npu:0")
+        self.assertEqual(str(xrt.resolve_torch_device(_NpuTorch, "npu")), "npu:2")
+        xrt.sync_device(_NpuTorch, xrt.resolve_torch_device(_NpuTorch, "npu"))
+        self.assertEqual(fallback_sync, ["npu:2"])
+
 
 if __name__ == "__main__":
     unittest.main()

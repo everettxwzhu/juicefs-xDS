@@ -105,7 +105,7 @@ def register_vllm_plugin() -> None:
 
     @register_model_loader("juicefs_xds")
     class JuiceFSXDSModelLoader(DefaultModelLoader):
-        """vLLM ModelLoader streaming safetensors directly into ``cuda:{local_rank}`` via xDS."""
+        """vLLM ModelLoader streaming safetensors directly into accelerator VRAM via xDS."""
 
         def __init__(self, load_config: LoadConfig):
             BaseModelLoader.__init__(self, load_config)

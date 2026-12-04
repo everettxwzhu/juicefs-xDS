@@ -36,17 +36,50 @@ def import_torch(_torch=None):
     return torch
 
 
+def _detect_accelerator_backend(torch_mod) -> tuple:
+    """Detect the active PyTorch accelerator ``(dev_type, current_idx)`` without vendor hardcoding."""
+    acc = getattr(torch_mod, "accelerator", None)
+    if acc is not None and getattr(acc, "is_available", lambda: False)():
+        cur = acc.current_accelerator()
+        dev_type = getattr(cur, "type", str(cur))
+        idx_fn = getattr(acc, "current_device_index", None)
+        return dev_type, (int(idx_fn()) if callable(idx_fn) else 0)
+
+    # Fallback for older PyTorch releases or lightweight mocks without torch.accelerator.
+    for attr in dir(torch_mod):
+        if attr.startswith("_") or attr in ("cpu", "meta", "backends", "distributed", "accelerator"):
+            continue
+        mod = getattr(torch_mod, attr, None)
+        is_avail = getattr(mod, "is_available", None)
+        cur_dev = getattr(mod, "current_device", None)
+        if callable(is_avail) and callable(cur_dev):
+            try:
+                if is_avail():
+                    return attr, int(cur_dev())
+            except Exception:
+                continue
+    raise RuntimeError("No available PyTorch accelerator detected; pass an explicit device specifier.")
+
+
 def resolve_torch_device(torch_mod, device=None):
-    """Normalize a device specifier; defaults to current CUDA device (respecting local_rank)."""
-    cuda = getattr(torch_mod, "cuda", None)
-    cur_idx = (lambda: cuda.current_device()) if (cuda and getattr(cuda, "is_available", lambda: False)() and hasattr(cuda, "current_device")) else (lambda: 0)
+    """Normalize a device specifier; defaults to the active accelerator (respecting local_rank)."""
     if device is None:
-        return torch_mod.device("cuda", cur_idx())
+        dev_type, cur_idx = _detect_accelerator_backend(torch_mod)
+        return torch_mod.device(dev_type, cur_idx)
     if isinstance(device, int):
-        return torch_mod.device("cuda", device)
+        dev_type, _ = _detect_accelerator_backend(torch_mod)
+        return torch_mod.device(dev_type, device)
     dev = torch_mod.device(device)
-    if dev.type == "cuda" and getattr(dev, "index", None) is None:
-        return torch_mod.device("cuda", cur_idx())
+    if is_accelerator_device(torch_mod, dev) and getattr(dev, "index", None) is None:
+        mod = getattr(torch_mod, dev.type, None)
+        if mod is not None and getattr(mod, "is_available", lambda: False)() and hasattr(mod, "current_device"):
+            return torch_mod.device(dev.type, int(mod.current_device()))
+        acc = getattr(torch_mod, "accelerator", None)
+        if acc is not None and getattr(acc, "is_available", lambda: False)():
+            cur = acc.current_accelerator()
+            if getattr(cur, "type", str(cur)) == dev.type and hasattr(acc, "current_device_index"):
+                return torch_mod.device(dev.type, int(acc.current_device_index()))
+        return torch_mod.device(dev.type, 0)
     return dev
 
 
@@ -61,6 +94,13 @@ def is_accelerator_device(torch_mod, device) -> bool:
 
 def sync_device(torch_mod, dev) -> None:
     """Synchronize accelerator work on *dev* before DMA overwrites or unregisters memory."""
+    acc = getattr(torch_mod, "accelerator", None)
+    if acc is not None and hasattr(acc, "synchronize"):
+        try:
+            acc.synchronize(dev)
+            return
+        except Exception:
+            pass
     dev_type = getattr(dev, "type", str(dev).split(":", 1)[0])
     mod = getattr(torch_mod, dev_type, None)
     if mod is not None and hasattr(mod, "synchronize"):
